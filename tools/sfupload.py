@@ -1,0 +1,353 @@
+# Alch3myOS: getting files onto SourceForge (and, with send(), any SSH server), for publish.py.
+#
+#   - the folders: SourceForge only takes a file into a folder that already exists, so
+#     ensure_folders() makes each level first (over SFTP, with your SSH key)
+#   - the copy: rsync (resumes a dropped upload, skips a file that's already there) or scp
+#     (always starts over). UPLOAD_TOOL in release.conf picks one; auto = rsync if you have it
+#   - the progress: both tools' own progress output is turned into one plain progress bar
+import os
+import re
+import select
+import shutil
+import subprocess
+import sys
+import time
+
+HOST = "frs.sourceforge.net"
+SSH_OPTS = ["-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=6"]
+TTY = sys.stdout.isatty()
+COLOR = TTY and not os.environ.get("NO_COLOR")
+R, B, DIM = ("\033[0m", "\033[1m", "\033[2m") if COLOR else ("", "", "")
+TRUECOLOR = os.environ.get("COLORTERM", "").lower() in ("truecolor", "24bit")
+
+
+def _fg(rgb, c256):
+    if not COLOR:
+        return ""
+    return "\033[38;2;%d;%d;%dm" % rgb if TRUECOLOR else "\033[38;5;%dm" % c256
+
+
+def _bg(rgb, c256):
+    if not COLOR:
+        return ""
+    return "\033[48;2;%d;%d;%dm" % rgb if TRUECOLOR else "\033[48;5;%dm" % c256
+
+
+GREEN, TRACK, RED = _fg((43, 230, 140), 42), _fg((52, 58, 66), 237), _fg((255, 95, 95), 203)
+TRACK_BG = _bg((52, 58, 66), 237)
+EIGHTHS = " ▏▎▍▌▋▊▉"
+
+
+class UploadError(Exception):
+    pass
+
+
+def human(n):
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1000 or unit == "GB":
+            return "%d %s" % (n, unit) if unit == "B" else "%.*f %s" % (2 if unit == "GB" else 1, n, unit)
+        n /= 1000.0
+
+
+def clock(s):
+    s = int(max(s, 0))
+    return "%d:%02d:%02d" % (s // 3600, s % 3600 // 60, s % 60) if s >= 3600 else "%d:%02d" % (s // 60, s % 60)
+
+
+def remote_dir(project, folder):
+    return "/home/frs/project/%s/%s" % (project, folder.strip("/"))
+
+
+def tree(project, folder, names):
+    """The folder plan, as a little tree."""
+    parts = [p for p in folder.strip("/").split("/") if p]
+    out = ["   %ssourceforge.net/projects/%s/files/%s" % (DIM, project, R)]
+    pad = "   "
+    for p in parts:
+        out.append("%s└─ %s%s/%s" % (pad, B, p, R))
+        pad += "   "
+    for i, n in enumerate(names):
+        out.append("%s%s %s" % (pad, "└─" if i == len(names) - 1 else "├─", n))
+    return out
+
+
+def ensure_folders(user, project, folder, quiet=False):
+    """Makes every level of the folder over SFTP (levels that exist are left alone).
+    Returns (ok, message)."""
+    if not shutil.which("sftp"):
+        return False, "no sftp here"
+    base = remote_dir(project, "")
+    parts = [p for p in folder.strip("/").split("/") if p]
+    levels = [base + "/".join(parts[:i]) for i in range(1, len(parts) + 1)]
+    batch = "".join("-mkdir %s\n" % l for l in levels) + "ls -1 %s\n" % levels[-1]
+    r = _sftp(user, batch, 120)
+    if r is None:
+        return False, "SourceForge didn't answer"
+    if r.returncode != 0:
+        err = (r.stderr.strip().splitlines() or ["sftp failed"])[-1]
+        return False, err
+    return True, "ready"
+
+
+def _sftp(user, batch, timeout=60):
+    if not shutil.which("sftp"):
+        return None
+    try:
+        return subprocess.run(["sftp", "-b", "-"] + SSH_OPTS + ["-o", "ConnectTimeout=20", "%s@%s" % (user, HOST)],
+                              input=batch, text=True, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None
+
+
+def check_login(user):
+    """(ok, message): can we log in to SourceForge with this user and an SSH key?"""
+    r = _sftp(user, "pwd\n", 45)
+    if r is None:
+        return False, "no sftp here, or SourceForge didn't answer"
+    if r.returncode != 0:
+        return False, (r.stderr.strip().splitlines() or ["login failed"])[-1]
+    return True, "ok"
+
+
+def verify(user, project, folder, files):
+    """Checks every file is on SourceForge at its full size. Returns a list of problems."""
+    r = _sftp(user, "ls -l %s\n" % remote_dir(project, folder), 90)
+    if r is None or r.returncode != 0:
+        return None  # couldn't look; not the same as a bad upload
+    sizes = {}
+    for line in r.stdout.splitlines():
+        parts = line.split(None, 8)
+        if len(parts) == 9 and parts[4].isdigit():
+            sizes[os.path.basename(parts[8].strip())] = int(parts[4])
+    problems = []
+    for f in files:
+        n, want = os.path.basename(f), os.path.getsize(f)
+        if n not in sizes:
+            problems.append("%s isn't there" % n)
+        elif sizes[n] != want:
+            problems.append("%s is %s there, should be %s" % (n, human(sizes[n]), human(want)))
+    return problems
+
+
+def upload(user, project, folder, files, tool="auto"):
+    """Uploads files into project/folder with the Alch3myOS bar. Raises UploadError."""
+    dest = "%s@%s:%s/" % (user, HOST, remote_dir(project, folder))
+    print(" Uploading with %s to %s/%s/" % (pick_tool(tool), project, folder.strip("/")))
+    send(files, dest, tool)
+    problems = verify(user, project, folder, files)
+    if problems is None:
+        print(" %s(couldn't list the folder to double-check the sizes)%s" % (DIM, R))
+    elif problems:
+        raise UploadError("the upload isn't complete: " + "; ".join(problems) + ". Run upload again.")
+    else:
+        print(" %s✔%s Checked on SourceForge: every file is there, full size" % (GREEN, R))
+
+
+def pick_tool(tool="auto"):
+    if tool == "auto":
+        tool = "rsync" if shutil.which("rsync") else "scp"
+    if not shutil.which(tool):
+        raise UploadError("%s isn't installed (set UPLOAD_TOOL=%s in release.conf, or install it)"
+                          % (tool, "scp" if tool == "rsync" else "rsync"))
+    return tool
+
+
+def send(files, dest, tool="auto"):
+    """Copies files to dest (user@host:/folder/) over SSH, one bar per file. Raises UploadError."""
+    tool = pick_tool(tool)
+    total, t0 = sum(os.path.getsize(f) for f in files), time.time()
+    for n, f in enumerate(files, 1):
+        size = os.path.getsize(f)
+        bar = Bar("%d/%d" % (n, len(files)), os.path.basename(f), size)
+        if tool == "rsync":
+            rc, said = _rsync(f, dest, bar)
+        else:
+            rc, said = _scp(f, dest, bar)
+        if rc != 0:
+            bar.fail()
+            hint = "Run upload again: rsync picks up where it stopped." if tool == "rsync" else \
+                "Run upload again (scp starts the file over; rsync would resume it)."
+            raise UploadError("%s didn't upload (%s exit %d). %s%s" % (
+                os.path.basename(f), tool, rc, hint, ("\n   " + said) if said else ""))
+        bar.finish()
+    took = max(time.time() - t0, 0.001)
+    print("\n Uploaded %d file%s: %s in %s (%s/s)" % (
+        len(files), "" if len(files) == 1 else "s", human(total), clock(took), human(total / took)))
+
+
+class Bar:
+    """A solid progress bar: Alch3myOS green on a dark track, a smooth leading edge, a spinner."""
+    SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+
+    def __init__(self, count, name, size):
+        self.count, self.name, self.size = count, name, size
+        self.pct, self.done, self.speed, self.eta = 0, 0, "", ""
+        self.t0, self.frame, self.drawn, self.logged = time.time(), 0, False, -10
+        cols = shutil.get_terminal_size((80, 24)).columns
+        self.w = max(12, min(36, cols - 48))
+        print("\n %s%s%s  %s%s%s  %s%s%s" % (DIM, count, R, B, name, R, DIM, human(size), R))
+
+    def update(self, pct=None, done=None, speed=None, eta=None):
+        if pct is not None:
+            self.pct = max(0, min(100, pct))
+        if done is not None:
+            self.done = min(done, self.size)
+        if speed:
+            self.speed = speed
+        if eta is not None:
+            self.eta = eta
+        if not TTY:  # a log: one line every 10%
+            if self.pct >= self.logged + 10 or (self.pct == 100 and self.logged < 100):
+                self.logged = self.pct - self.pct % 10
+                print("   %3d%%  %s of %s  %s%s" % (self.pct, human(self.done), human(self.size), self.speed,
+                                                  ("  %s left" % self.eta) if self.eta and self.pct < 100 else ""))
+            return
+        self.draw()
+
+    def _bar(self, pct, color):
+        w = self.w
+        exact = w * pct / 100.0
+        full, part = int(exact), int((exact - int(exact)) * 8)
+        if not COLOR:
+            s = "█" * full + (EIGHTHS[part] if part and full < w else "")
+            return s + "░" * (w - len(s))
+        s = color + "█" * full
+        if full < w:
+            s += (TRACK_BG + color + EIGHTHS[part] + R if part else TRACK + "█") + TRACK + "█" * (w - full - 1)
+        return s + R
+
+    def draw(self, final=False, failed=False):
+        if not TTY:
+            return
+        self.frame += 1
+        if final:
+            took = time.time() - self.t0
+            pct = self.pct if failed else 100
+            mark = RED + "✗" + R if failed else GREEN + "✔" + R
+            tail = "failed" if failed else "%s in %s  %s·%s  %s/s" % (
+                human(self.size), clock(took), DIM, R, human(self.size / max(took, 0.001)))
+            line = "   %s  %s  %s%3d%%%s  %s" % (mark, self._bar(pct, RED if failed else GREEN), B, pct, R, tail)
+        else:
+            tail = "%s%s%s / %s" % (B, human(self.done), R, human(self.size))
+            if self.speed:
+                tail += "  %s·%s  %s" % (DIM, R, self.speed)
+            if self.eta and self.pct < 100:
+                tail += "  %s·%s  %s left" % (DIM, R, self.eta)
+            line = "   %s%s%s  %s  %s%3d%%%s  %s" % (GREEN, self.SPIN[self.frame % len(self.SPIN)], R,
+                                                  self._bar(self.pct, GREEN), B, self.pct, R, tail)
+        sys.stdout.write("\r" + line + "\033[K")
+        sys.stdout.flush()
+        self.drawn = True
+
+    def tick(self):
+        if TTY and self.drawn:
+            self.draw()
+
+    def finish(self):
+        self.pct, self.done = 100, self.size
+        if TTY:
+            self.draw(final=True)
+            sys.stdout.write("\n")
+        else:
+            if self.logged < 100:
+                self.update(100, self.size)
+            took = time.time() - self.t0
+            print("   done: %s in %s (%s/s)" % (human(self.size), clock(took), human(self.size / max(took, 0.001))))
+
+    def fail(self):
+        if TTY and self.drawn:
+            self.draw(final=True, failed=True)
+            sys.stdout.write("\n")
+
+    def note(self, line):
+        """Prints a message from the tool (an error, a prompt) without breaking the bar."""
+        if TTY and self.drawn:
+            sys.stdout.write("\r\033[K")
+            self.drawn = False
+        print("   " + line)
+
+
+RSYNC_LINE = re.compile(r"^\s*([\d,.]+)\s+(\d+)%\s+(\S+/s)\s+(\d+:\d\d:\d\d)")
+SCP_LINE = re.compile(r"(\d+)%\s+([\d.]+\s*[KMGT]?B)\s+([\d.]+\s*[KMGT]?B/s)\s+(--:--|\d+:\d\d(?::\d\d)?)")
+
+
+def _speed(s):
+    m = re.match(r"([\d.,]+)\s*([kKMGT]?)B/s", s)
+    return "%s %sB/s" % (m.group(1), m.group(2).upper()) if m else s
+
+
+def _pump(fd, bar, parse, proc):
+    """Reads the tool's output, feeds the bar, animates it between updates. Returns what else it said."""
+    said, buf = [], b""
+    while True:
+        r, _, _ = select.select([fd], [], [], 0.08)
+        if r:
+            try:
+                chunk = os.read(fd, 4096)
+            except OSError:  # the pty closes with EIO when the tool exits
+                chunk = b""
+            if not chunk:
+                break
+            buf += chunk
+            parts = re.split(rb"[\r\n]", buf)
+            buf = parts.pop()
+            for raw in parts:
+                line = raw.decode("utf-8", "replace").strip()
+                if not line:
+                    continue
+                if not parse(line):
+                    if not line.startswith(("sending incremental", "sent ", "total size")):
+                        bar.note(line)
+                        said.append(line)
+        else:
+            bar.tick()
+            if proc.poll() is not None and not r:
+                # the tool has exited; drain what's left
+                try:
+                    rest = os.read(fd, 65536)
+                except OSError:
+                    rest = b""
+                if not rest:
+                    break
+                buf += rest
+    return "\n".join(said[-3:])
+
+
+def _rsync(f, dest, bar):
+    def parse(line):
+        m = RSYNC_LINE.match(line)
+        if not m:
+            return False
+        h, mi, s = (int(x) for x in m.group(4).split(":"))
+        bar.update(int(m.group(2)), int(re.sub(r"[,.]", "", m.group(1))), _speed(m.group(3)), clock(h * 3600 + mi * 60 + s))
+        return True
+
+    cmd = ["rsync", "-a", "--partial", "--info=progress2", "-e", "ssh " + " ".join(SSH_OPTS), f, dest]
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    bar.update(0, 0)
+    said = _pump(p.stdout.fileno(), bar, parse, p)
+    rc = p.wait()
+    p.stdout.close()
+    return rc, said
+
+
+def _scp(f, dest, bar):
+    """scp only shows progress on a terminal, so it gets a pseudo-terminal of its own."""
+    import pty
+    size = bar.size
+
+    def parse(line):
+        m = SCP_LINE.search(line)
+        if not m:
+            return False
+        pct = int(m.group(1))
+        bar.update(pct, size * pct // 100, _speed(m.group(3)), "" if m.group(4) == "--:--" else m.group(4))
+        return True
+
+    master, slave = pty.openpty()
+    p = subprocess.Popen(["scp"] + SSH_OPTS + [f, dest], stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+    os.close(slave)
+    bar.update(0, 0)
+    said = _pump(master, bar, parse, p)
+    os.close(master)
+    return p.wait(), said

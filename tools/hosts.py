@@ -1,0 +1,276 @@
+# Alch3myOS: where a build's files go. Every maintainer picks one per phone (`upload --setup`):
+#
+#   sourceforge   the Alch3myOS SourceForge project: SF_USER + your SSH key on SourceForge
+#   rclone        Google Drive, OneDrive, Dropbox, MEGA, pCloud, Backblaze... any rclone remote
+#   server        your own server: copied over SSH (rsync/scp), downloaded from its web address
+#   manual        you upload the files yourself and paste the links
+#
+# Settings (yours, in ~/.config/alch3my/release.conf; KEY_<device> wins over KEY):
+#   UPLOAD_HOST=sourceforge|rclone|server|manual
+#   SF_USER=you                       SF_PATH={device}/{version}       (SF_PROJECT is in tools/release.conf)
+#   RCLONE_REMOTE=gdrive:             RCLONE_PATH=Alch3myOS/{device}/{version}
+#   SERVER_DEST=you@host:/srv/files/{device}/{version}
+#   SERVER_URL=https://files.example.com/{device}/{version}
+import json
+import os
+import re
+import shutil
+import subprocess
+import urllib.parse
+
+import sfupload
+
+NAMES = {"sourceforge": "SourceForge", "rclone": "rclone (Google Drive, OneDrive, Dropbox, MEGA...)",
+         "server": "Your own server (SSH)", "manual": "By hand (paste the links)"}
+SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20"] + sfupload.SSH_OPTS
+
+
+class HostError(Exception):
+    pass
+
+
+def conf_for(conf, key, device):
+    return conf.get("%s_%s" % (key, device), conf.get(key, ""))
+
+
+def host_of(conf, device):
+    h = (conf_for(conf, "UPLOAD_HOST", device) or "").lower()
+    return h if h in NAMES else "sourceforge"
+
+
+def fill(tpl, device, version):
+    return (tpl or "").replace("{device}", device).replace("{version}", version or "")
+
+
+def where(conf, device, version, override=None):
+    """The folder the files go in, for this phone's host (the template filled in)."""
+    h = host_of(conf, device)
+    if h == "sourceforge":
+        return fill(override or conf_for(conf, "SF_PATH", device) or "{device}/{version}", device, version).strip("/")
+    if h == "rclone":
+        return fill(override or conf_for(conf, "RCLONE_PATH", device) or "Alch3myOS/{device}/{version}", device, version).rstrip("/")
+    if h == "server":
+        return fill(override or conf_for(conf, "SERVER_DEST", device), device, version).rstrip("/")
+    return ""
+
+
+def template_key(conf, device):
+    """The setting that holds this host's folder template (what `f) another folder` changes)."""
+    return {"sourceforge": "SF_PATH", "rclone": "RCLONE_PATH", "server": "SERVER_DEST"}.get(host_of(conf, device))
+
+
+def describe(conf, device, version, folder):
+    """One line: where this phone's files go."""
+    h = host_of(conf, device)
+    if h == "sourceforge":
+        return "sourceforge.net/projects/%s/files/%s/" % (conf.get("SF_PROJECT", "?"), folder)
+    if h == "rclone":
+        return "%s%s/" % (remote(conf, device), folder)
+    if h == "server":
+        return "%s/  (downloads from %s/)" % (folder, server_url(conf, device, version).rstrip("/"))
+    return "wherever you upload them (you paste the links)"
+
+
+def remote(conf, device):
+    r = conf_for(conf, "RCLONE_REMOTE", device)
+    return r if r.endswith(":") or not r else r + ":"
+
+
+def server_url(conf, device, version):
+    return fill(conf_for(conf, "SERVER_URL", device), device, version)
+
+
+# ---------------------------------------------------------------- checks
+def check(conf, device):
+    """(ok, message): can this phone's files be uploaded right now?"""
+    h = host_of(conf, device)
+    if h == "sourceforge":
+        user = conf_for(conf, "SF_USER", device)
+        if not user:
+            return False, "no SourceForge username (SF_USER)"
+        ok, why = sfupload.check_login(user)
+        return ok, ("SourceForge login works (%s)" % user) if ok else \
+            "SourceForge login failed: %s. Add your SSH key: SourceForge > Account > SSH Settings" % why
+    if h == "rclone":
+        if not shutil.which("rclone"):
+            return False, "rclone isn't installed: https://rclone.org/install/ (or: sudo apt install rclone)"
+        r = remote(conf, device)
+        if not r:
+            return False, "no rclone remote set (RCLONE_REMOTE)"
+        try:
+            p = subprocess.run(["rclone", "lsd", r, "--max-depth", "1"], capture_output=True, text=True, timeout=90)
+        except subprocess.TimeoutExpired:
+            return False, "%s didn't answer" % r
+        if p.returncode != 0:
+            return False, "rclone can't open %s: %s. Fix it with: rclone config reconnect %s" % (
+                r, (p.stderr.strip().splitlines() or ["?"])[-1], r)
+        if can_link(r) is False:
+            return False, ("%s can't make public download links, so phones couldn't download from it. Pick a "
+                           "remote that can (Google Drive, OneDrive, Dropbox, MEGA, pCloud...)" % r)
+        return True, "rclone can reach %s" % r
+    if h == "server":
+        dest = conf_for(conf, "SERVER_DEST", device)
+        if ":" not in dest or not conf_for(conf, "SERVER_URL", device):
+            return False, "SERVER_DEST (you@host:/folder) and SERVER_URL (its web address) are both needed"
+        host = dest.split(":", 1)[0]
+        try:
+            p = subprocess.run(SSH + [host, "true"], capture_output=True, text=True, timeout=60)
+        except subprocess.TimeoutExpired:
+            return False, "%s didn't answer" % host
+        return (True, "SSH login works (%s)" % host) if p.returncode == 0 else \
+            (False, "can't log in to %s without a password: %s. Set up an SSH key: ssh-copy-id %s"
+             % (host, (p.stderr.strip().splitlines() or ["?"])[-1], host))
+    return True, "you upload by hand and paste the links"
+
+
+# ---------------------------------------------------------------- upload
+def upload(conf, device, folder, files):
+    """Uploads files for this phone. Raises HostError."""
+    h = host_of(conf, device)
+    try:
+        if h == "sourceforge":
+            user = conf_for(conf, "SF_USER", device)
+            if not user or not conf.get("SF_PROJECT"):
+                raise HostError("uploading to SourceForge needs SF_USER and SF_PROJECT (`upload --setup`)")
+            proj = conf["SF_PROJECT"]
+            print(" Making sure %s/%s exists on SourceForge ..." % (proj, folder))
+            ok, why = sfupload.ensure_folders(user, proj, folder)
+            if not ok:
+                print(" Couldn't check the folder: %s. If the upload fails, make it in the browser:\n"
+                      "   sourceforge.net/projects/%s/files/ -> Add Folder: %s" % (why, proj, " then ".join(folder.split("/"))))
+            sfupload.upload(user, proj, folder, files, conf.get("UPLOAD_TOOL", "auto").lower())
+        elif h == "server":
+            host, path = folder.split(":", 1)
+            subprocess.run(SSH + [host, "mkdir -p %s" % shquote(path)], check=False, timeout=60)
+            print(" Uploading to %s" % folder)
+            sfupload.send(files, folder.rstrip("/") + "/", conf.get("UPLOAD_TOOL", "auto").lower())
+            bad = []
+            for f in files:
+                p = subprocess.run(SSH + [host, "stat -c %%s %s" % shquote(path.rstrip("/") + "/" + os.path.basename(f))],
+                                   capture_output=True, text=True, timeout=60)
+                if p.returncode == 0 and p.stdout.strip().isdigit() and int(p.stdout) != os.path.getsize(f):
+                    bad.append(os.path.basename(f))
+            if bad:
+                raise HostError("not complete on the server: %s. Run upload again." % ", ".join(bad))
+        elif h == "rclone":
+            rclone_upload(remote(conf, device) + folder, files)
+        else:
+            print(" Upload these yourself, then paste their links when asked:")
+            for f in files:
+                print("   %s  (%s)" % (f, sfupload.human(os.path.getsize(f))))
+    except sfupload.UploadError as e:
+        raise HostError(str(e))
+
+
+def shquote(s):
+    return "'" + s.replace("'", "'\\''") + "'"
+
+
+RCLONE_STATS = re.compile(r"([\d.]+\s*\w*B)\s*/\s*([\d.]+\s*\w*B),\s*(\d+)%,\s*([\d.]+\s*\w*B/s)(?:,\s*ETA\s*(\S+))?")
+
+
+def rclone_upload(dest, files):
+    if not shutil.which("rclone"):
+        raise HostError("rclone isn't installed: https://rclone.org/install/")
+    print(" Uploading with rclone to %s/" % dest)
+    for n, f in enumerate(files, 1):
+        size = os.path.getsize(f)
+        bar = sfupload.Bar("%d/%d" % (n, len(files)), os.path.basename(f), size)
+
+        def parse(line):
+            m = RCLONE_STATS.search(line)
+            if not m:
+                return any(w in line for w in ("Transferred:", "Elapsed time:", "Checks:", "Transferring:"))
+            pct = int(m.group(3))
+            bar.update(pct, size * pct // 100, m.group(4), (m.group(5) or "").strip("-"))
+            return True
+
+        cmd = ["rclone", "copyto", f, "%s/%s" % (dest, os.path.basename(f)), "--stats", "1s", "--stats-one-line",
+               "--stats-log-level", "NOTICE", "--retries", "3", "--low-level-retries", "10"]
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        bar.update(0, 0)
+        said = sfupload._pump(p.stdout.fileno(), bar, parse, p)
+        rc = p.wait()
+        p.stdout.close()
+        if rc != 0:
+            bar.fail()
+            raise HostError("%s didn't upload (rclone exit %d). Run upload again.%s" % (
+                os.path.basename(f), rc, ("\n   " + said) if said else ""))
+        bar.finish()
+    p = subprocess.run(["rclone", "lsjson", dest, "--files-only"], capture_output=True, text=True, timeout=120)
+    try:
+        there = {x["Name"]: x["Size"] for x in json.loads(p.stdout or "[]")}
+    except ValueError:
+        there = None
+    if there is not None:
+        bad = [os.path.basename(f) for f in files if there.get(os.path.basename(f)) not in (os.path.getsize(f), -1)]
+        if bad:
+            raise HostError("not complete on %s: %s. Run upload again." % (dest, ", ".join(bad)))
+        print(" %s✔%s Checked: every file is there, full size" % (sfupload.GREEN, sfupload.R))
+
+
+# ---------------------------------------------------------------- links
+def link(conf, device, version, folder, filename, planned=False):
+    """The download link for a file that's been uploaded (planned: before it's uploaded, a preview)."""
+    h = host_of(conf, device)
+    if h == "sourceforge":
+        proj = conf.get("SF_PROJECT")
+        if not proj:
+            raise HostError("no download link: set SF_PROJECT in release.conf, or pass --url")
+        return "https://sourceforge.net/projects/%s/files/%s/%s/download" % (proj, folder, filename)
+    if h == "server":
+        base = server_url(conf, device, version).rstrip("/")
+        if not base:
+            raise HostError("SERVER_URL isn't set, so there's no download link")
+        return "%s/%s" % (base, urllib.parse.quote(filename))
+    if h == "rclone":
+        if planned:
+            return "https://(made by rclone after the upload)/%s" % filename
+        target = "%s%s/%s" % (remote(conf, device), folder, filename)
+        try:
+            p = subprocess.run(["rclone", "link", target], capture_output=True, text=True, timeout=120)
+        except subprocess.TimeoutExpired:
+            p = None
+        url = (p.stdout.strip().splitlines() or [""])[-1] if p and p.returncode == 0 else ""
+        if not url.startswith("http"):
+            raise HostError("rclone couldn't make a public link for %s%s. Some remotes can't share links; "
+                            "pass --url, or pick another host with `upload --setup`" % (
+                                target, (": " + (p.stderr.strip().splitlines() or [""])[-1]) if p else ""))
+        return direct(url)
+    key = "_LINK_" + filename
+    if conf.get(key):
+        return conf[key]
+    if planned:
+        return "https://(the link you paste)/%s" % filename
+    raise HostError("%s is uploaded by hand: pass its link with --url (or --boot-url)" % filename)
+
+
+def direct(url):
+    """A share link as a link that downloads the file itself: the phone's Updater can't click through
+    Google Drive's "can't scan this file for viruses" page."""
+    m = re.search(r"drive\.google\.com/(?:open\?id=|file/d/|uc\?(?:[^#]*&)?id=)([\w-]+)", url)
+    if m:
+        return "https://drive.usercontent.google.com/download?id=%s&export=download&confirm=t" % m.group(1)
+    if "dropbox.com/" in url:
+        return re.sub(r"([?&])dl=0", r"\1dl=1", url) if "dl=0" in url else url + ("&" if "?" in url else "?") + "dl=1"
+    return url
+
+
+def can_link(r):
+    """Can this rclone remote make public links? None when rclone won't say."""
+    try:
+        p = subprocess.run(["rclone", "backend", "features", r], capture_output=True, text=True, timeout=60)
+        return bool(json.loads(p.stdout).get("Features", {}).get("PublicLink"))
+    except (subprocess.TimeoutExpired, ValueError, OSError):
+        return None
+
+
+def remotes():
+    """The rclone remotes set up on this computer."""
+    if not shutil.which("rclone"):
+        return []
+    try:
+        p = subprocess.run(["rclone", "listremotes"], capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        return []
+    return [l.strip() for l in p.stdout.splitlines() if l.strip().endswith(":")]
