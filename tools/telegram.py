@@ -18,7 +18,7 @@
 #     telegram.py release STATE.json [--bash-conf config.conf] [--local-dir DIR] [--state-dir DIR]
 #
 # Placeholders: {project} {model} {device} {version} {android} {status} {maintainer} {date} {size}
-#   {filename} {md5} {whatsnew} {source_changes} {device_changes} {changes} {boot} {joke} {tags}
+#   {filename} {md5} {whatsnew} {source_changes} {device_changes} {changes} {boot} {device_note} {joke} {tags}
 # A line whose placeholders all come out empty is left out.
 #
 # Buttons (TG_BUTTONS, rows split by |): download source device support donate (also boot, flash, file),
@@ -27,6 +27,7 @@
 # The post is checked before it goes out: Telegram counts 1,024 characters under a picture (tags
 # don't count) and rejects broken tags. Too long: picture first, then the text. Rejected: sent again
 # as plain text. A release post is never silently lost.
+import datetime
 import html
 import json
 import os
@@ -48,7 +49,6 @@ DEFAULT_BUTTONS = "download | source device | support"
 LABELS = {"download": "⬇️ Download", "file": "📦 ROM zip", "boot": "🧩 IMGs", "source": "📜 Source changelog",
           "device": "📱 Device changelog", "flash": "📖 How to Flash",
           "support": "💬 Support Group", "donate": "💸 Donate"}
-# the long names (publish.py's) and short TG_ ones both work
 ALIASES = {"TG_TOKEN": "TELEGRAM_BOT_TOKEN", "TG_CHAT_ID": "TELEGRAM_CHAT_ID",
            "TG_TEST_CHAT_ID": "TELEGRAM_TEST_CHAT_ID", "TG_THREAD_ID": "TELEGRAM_THREAD_ID"}
 JOKES = [
@@ -67,7 +67,12 @@ DEFAULT_TEMPLATE = """🧪 <b>{project} Update</b>
 👤 {maintainer}
 📅 {date} · {size}
 
+{boot}
+{device_note}
+
 {whatsnew}
+
+{joke}
 
 {tags}
 """
@@ -75,6 +80,11 @@ DEFAULT_TEMPLATE = """🧪 <b>{project} Update</b>
 
 def say(msg):
     print(msg, flush=True)
+
+
+def _format_date(ts=None):
+    dt = datetime.datetime.fromtimestamp(ts if ts is not None else time.time())
+    return "%s %d, %d" % (dt.strftime("%B"), dt.day, dt.year)
 
 
 HOW = {
@@ -96,7 +106,6 @@ def read(path):
         return f.read()
 
 
-# ---------------------------------------------------------------- settings
 def simple_conf(path):
     """KEY=value lines (release.conf's format)."""
     conf = {}
@@ -132,12 +141,11 @@ def settings(bash_confs=(), extra=None):
     for p in bash_confs:
         conf.update(bash_conf(p))
     conf.update(extra or {})
-    # GitHub (tools/ci.py) hands the bot token and chats over as secrets, in the environment
     for long_, short in (("TELEGRAM_BOT_TOKEN", "TG_TOKEN"), ("TELEGRAM_CHAT_ID", "TG_CHAT_ID"),
                          ("TELEGRAM_TEST_CHAT_ID", "TG_TEST_CHAT_ID"), ("TELEGRAM_ALERT_CHAT_ID", "TG_ALERT_CHAT_ID")):
         if os.environ.get(long_):
             conf[long_] = os.environ[long_]
-            conf.pop(short, None)          # so the alias below takes the secret, not a file's value
+            conf.pop(short, None)
     for short, long_ in ALIASES.items():
         if not conf.get(short) and conf.get(long_):
             conf[short] = conf[long_]
@@ -156,7 +164,6 @@ def chats(s):
     return [c.strip() for c in (s or "").split(",") if c.strip()]
 
 
-# ---------------------------------------------------------------- checks
 ALLOWED = {"b", "strong", "i", "em", "u", "ins", "s", "strike", "del", "code", "pre", "a",
            "tg-spoiler", "span", "blockquote", "tg-emoji"}
 ENTITY = re.compile(r"&(lt|gt|amp|quot|#\d+|#x[0-9a-fA-F]+);")
@@ -209,7 +216,6 @@ def tg_len(text):
     return len(plain(text).encode("utf-16-le")) // 2
 
 
-# ---------------------------------------------------------------- the post
 def first_of(paths):
     return next((p for p in paths if p and os.path.isfile(p)), None)
 
@@ -224,8 +230,19 @@ def template_for(device, local_dir=None):
     return "built-in card", DEFAULT_TEMPLATE
 
 
+def device_note_for(conf, device):
+    """Optional one-line per-device callout from telegram/note-<device>.html or TG_NOTE_<device>."""
+    tg_note = os.path.join(REPO, "telegram", "note-%s.html" % device)
+    if os.path.isfile(tg_note):
+        txt = read(tg_note).strip()
+        if txt:
+            return txt
+    raw = (conf.get("TG_NOTE_" + device) or "").strip()
+    return ("⚠️ <i>%s</i>" % html.escape(raw, quote=False)) if raw else ""
+
+
 def banner_for(conf, device, local_dir=None):
-    if (conf.get("TG_BANNER") or "").upper() == "DISABLED":
+    if (per_device(conf, "TG_BANNER", device) or "").upper() == "DISABLED":
         return None
     tg = os.path.join(REPO, "telegram")
     names = [os.path.join(tg, "banner-%s.%s" % (device, e)) for e in ("png", "jpg", "jpeg")] + \
@@ -254,7 +271,7 @@ def whats_new(state, cap, esc):
         parts = {k: [tidy(l) for l in ch.get(k) or [] if l.strip() and not l.strip().endswith(":")]
                  for k in ("source", "device")}
         total = sum(len(v) for v in parts.values())
-    else:  # a build script's changelog text: "    - subject" lines, "… and N more"
+    else:
         lines, total = [], 0
         for l in (state.get("changelog") or "").splitlines():
             m = re.match(r"\s+- (.+)", l)
@@ -289,8 +306,6 @@ def links(state, conf):
     V, L = state.get("values", {}), state.get("links", {})
     d = V.get("device", "")
     site = (conf.get("WEBSITE") or "https://alch3myos.github.io").rstrip("/")
-    # Download opens the phone's card on the website (the zip, the boot images and how to flash, in
-    # one place); TG_DOWNLOAD=direct makes it the file itself
     page = "%s/downloads.html#%s" % (site, d)
     direct = (conf.get("TG_DOWNLOAD") or "website").lower() == "direct"
     return {"download": (L.get("download") or page) if direct else page, "file": L.get("download"), "boot": L.get("boot"),
@@ -301,7 +316,7 @@ def links(state, conf):
             "donate": per_device(conf, "PAYPAL", d)}
 
 
-def render(state, conf, local_dir=None):
+def render(state, conf, local_dir=None, fit_caption=False):
     """(text, keyboard, template name) for this release with today's template and settings."""
     esc = lambda s: html.escape(s or "", quote=False)
     V = state.get("values", {})
@@ -315,35 +330,51 @@ def render(state, conf, local_dir=None):
     size = int(V.get("size_bytes") or 0)
     v["size"] = ("%.1f GB" % (size / 1e9)) if size >= 1e9 else ("%d MB" % (size / 1e6)) if size else ""
     v["joke"] = ("💡 <i>%s</i>" % esc(random.choice(JOKES))) if conf.get("POST_JOKES") == "ENABLED" else ""
+    v["device_note"] = device_note_for(conf, device)
     try:
-        cap = int(conf.get("TG_CHANGES_MAX") or 5)
+        cap = int(per_device(conf, "TG_CHANGES_MAX", device) or 5)
     except ValueError:
         cap = 5
-    v.update(whats_new(state, cap, esc))
+
     L = links(state, conf)
     if L.get("boot"):
-        v["boot"] = "🧩 Signed IMGs included: flash them, or patch <code>init_boot.img</code> for root."
+        v["boot"] = "🧩 Release-signed IMGs included: flash them directly, or patch <code>init_boot.img</code> for root."
     elif conf.get("BOOT_IMAGES") == "DISABLED":
         v["boot"] = ""
     else:
-        v["boot"] = ("🧩 IMGs: extract them from the zip with payload-dumper-go "
-                     "(<code>-p boot,init_boot,vendor_boot,dtbo,vendor_kernel_boot</code>).")
+        v["boot"] = "🧩 IMGs: extract release-signed images from the ROM zip via <code>tools/payload.py</code>."
 
     tname, tpl = template_for(device, local_dir)
-    out = []
-    for line in tpl.splitlines():
-        known = [k for k in re.findall(r"\{(\w+)\}", line) if k in v]
-        if known and all(not v[k] for k in known):
-            continue                                   # every placeholder here is empty: drop the line
-        out.append(re.sub(r"\{(\w+)\}", lambda m: v.get(m.group(1), m.group(0)), line).rstrip())
-    text = re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
-    text = re.sub(r" · (?= · |$)", "", text, flags=re.M)
+
+    def _build_text(cur_cap):
+        v_copy = dict(v)
+        v_copy.update(whats_new(state, cur_cap, esc))
+        out = []
+        for line in tpl.splitlines():
+            known = [k for k in re.findall(r"\{(\w+)\}", line) if k in v_copy]
+            if known and all(not v_copy[k] for k in known):
+                continue
+            out.append(re.sub(r"\{(\w+)\}", lambda m: v_copy.get(m.group(1), m.group(0)), line).rstrip())
+        rendered = re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
+        return re.sub(r" · (?= · |$)", "", rendered, flags=re.M)
+
+    text = _build_text(cap)
+    if fit_caption and tg_len(text) > CAPTION_MAX and cap > 1:
+        for try_cap in range(cap - 1, 0, -1):
+            candidate = _build_text(try_cap)
+            if tg_len(candidate) <= CAPTION_MAX:
+                text = candidate
+                break
+
+    btn_spec = per_device(conf, "TG_BUTTONS", device) or DEFAULT_BUTTONS
+    if L.get("boot") and "boot" not in btn_spec.split() and not per_device(conf, "TG_BUTTONS", device):
+        btn_spec = btn_spec.replace("download", "download boot", 1)
 
     rows, used = [], set()
-    for row in (conf.get("TG_BUTTONS") or DEFAULT_BUTTONS).split("|"):
+    for row in btn_spec.split("|"):
         btns = []
         for b in row.split():
-            if b == "changelog":      # the old single changelog button: it's the device changelog now
+            if b == "changelog":
                 b = "device"
             if b in used:
                 continue
@@ -374,7 +405,6 @@ def report(text, banner, tname):
     return probs
 
 
-# ---------------------------------------------------------------- Telegram
 class Tg:
     def __init__(self, token):
         self.base = "%s/bot%s/" % ((os.environ.get("TG_API_URL") or "https://api.telegram.org").rstrip("/"), token)
@@ -473,8 +503,8 @@ def targets_for(conf, device):
 def post(state, conf, targets, test=False, local_dir=None):
     """Sends to every chat in targets. Returns how many failed."""
     device = state.get("values", {}).get("device", "")
-    text, kb, tname = render(state, conf, local_dir)
     banner = banner_for(conf, device, local_dir)
+    text, kb, tname = render(state, conf, local_dir, fit_caption=bool(banner))
     report(text, banner, tname)
     token = conf.get("TG_TOKEN")
     if not token:
@@ -521,7 +551,6 @@ def hint(desc):
     return ""
 
 
-# ---------------------------------------------------------------- state
 def state_file(device, state_dir=None):
     return os.path.join(state_dir or STATE_DIR, "%s.json" % device)
 
@@ -552,7 +581,7 @@ def release(state, conf, state_dir=None, local_dir=None):
         say("❌ No release chat set yet.\n" + HOW["token"])
         return 1
     failed = post(state, conf, targets, local_dir=local_dir)
-    save_state(state, state_dir)          # kept even when a chat failed, so `test` can resend it
+    save_state(state, state_dir)
     return 0 if failed == 0 else (1 if failed == len(targets) else 2)
 
 
@@ -579,7 +608,7 @@ def state_from_ota(device, conf):
                 cur = src if l.strip().startswith("Source") else dev
             elif l.strip() and cur is not None:
                 cur.append(l)
-    when = time.strftime("%B %-d, %Y", time.localtime(e.get("timestamp") or time.time()))
+    when = _format_date(e.get("timestamp"))
     return {"values": {"model": device_model(device, conf), "device": device, "version": e.get("version", ""),
                        "android": conf.get("ANDROID_VERSION") or "17", "status": e.get("buildtype", ""),
                        "maintainer_name": e.get("maintainer", ""), "date": when,
@@ -605,7 +634,7 @@ def device_model(device, conf=None):
 def sample_state(conf, device):
     return {"values": {"model": device_model(device, conf), "device": device, "version": "1.1", "android": "17",
                        "status": "OFFICIAL", "maintainer_name": per_device(conf, "MAINTAINER", device),
-                       "date": time.strftime("%B %-d, %Y"), "size_bytes": 2400000000,
+                       "date": _format_date(), "size_bytes": 2400000000,
                        "filename": "Alch3myOS-1.1-%s-OFFICIAL-test.zip" % device},
             "changes": {"source": ["• Sample source change %d" % i for i in range(1, 5)],
                         "device": ["• Sample device change %d" % i for i in range(1, 4)]},
@@ -642,12 +671,13 @@ def main(argv):
         ap.error("which device?  telegram.py %s grizzly" % a.mode)
     state = latest(conf, device, a.state_dir)
     if a.mode == "check":
-        text, kb, tname = render(state, conf, a.local_dir)
+        banner = banner_for(conf, device, a.local_dir)
+        text, kb, tname = render(state, conf, a.local_dir, fit_caption=bool(banner))
         say("─" * 48)
         say(text)
         say("─" * 48)
         say("Buttons: " + " | ".join(" ".join(b["text"] for b in row) for row in kb["inline_keyboard"]))
-        report(text, banner_for(conf, device, a.local_dir), tname)
+        report(text, banner, tname)
         big = dict(state, changes={"source": ["Source change %02d %s" % (i, "x" * 50) for i in range(30)],
                                    "device": ["Device change %02d %s" % (i, "x" * 50) for i in range(30)]})
         say("📏 on a big release (long What's new): about %d characters" % tg_len(render(big, conf, a.local_dir)[0]))

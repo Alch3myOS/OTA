@@ -1,29 +1,76 @@
-# The Telegram release post
+# The Telegram Release Post
 
-Every maintainer's release post is made from this folder, so every phone's post looks the same.
+Every maintainer's release post is generated from this folder so every device's announcement shares the exact same design, typography, and button layout.
 
-| file | what it is |
+## Files in `telegram/`
+
+| File | Purpose |
 |---|---|
-| `post.html` | the post (Telegram HTML: `<b>` `<i>` `<code>` `<a href="…">`) |
-| `post-<device>.html` | optional: one phone's own post, used instead of `post.html` |
-| `banner.png` | the picture on top of every post (`.jpg` works too). Wide, about 1280 × 640, under 10 MB |
-| `banner-<device>.png` | optional: one phone's own picture |
+| `post.html` | Default post template (Telegram HTML: `<b>`, `<i>`, `<u>`, `<s>`, `<code>`, `<pre>`, `<a href="…">`, `<blockquote>`) |
+| `post-<device>.html` | Optional per-device template override (used instead of `post.html` for that device) |
+| `note-<device>.html` | Optional one-line device callout rendered in `{device_note}` without duplicating `post.html` |
+| `banner.png` | Default header banner image (`.jpg`/`.jpeg` also supported; ~1280 × 640 px, under 10 MB) |
+| `banner-<device>.png` | Optional per-device header banner image |
 
-The buttons and the rest are in `tools/release.conf` (`TG_BUTTONS`, `TG_CHANGES_MAX`, `PROJECT_TAGS`, ...).
-The easiest way to change any of it is the post builder page: design it there, copy the template
-into `post.html` and the settings into `tools/release.conf`, then push.
+Design visually in the post builder at **https://alch3myos.github.io/post-builder.html**, then paste the generated template into `post.html` and settings into `tools/release.conf`.
 
-Placeholders: `{project} {model} {device} {version} {android} {status} {maintainer} {date} {size}
-{filename} {md5} {whatsnew} {source_changes} {device_changes} {changes} {boot} {joke} {tags}`.
-A line whose placeholders all come out empty is left out.
+---
 
-Who posts where (the bot token, the chats) is each maintainer's own, in
-`~/.config/alch3my/release.conf`, never in this repo. `upload --setup` asks for it once.
+## Available Placeholders
 
-Check a change before the next release (sends nothing):
+Any line whose placeholders all resolve to empty strings is automatically omitted (with extra blank lines collapsed):
 
-    upload check          (or: upload check grizzly)
+| Placeholder | Output |
+|---|---|
+| `{project}` | Project name (`Alch3myOS`) |
+| `{model}` | Marketing device name from `MODEL_<device>` (e.g., `Pixel 11 Pro`) |
+| `{device}` | Device codename (e.g., `grizzly`) |
+| `{version}` | ROM version (e.g., `1.1`) |
+| `{android}` | Android version (e.g., `17`) |
+| `{status}` | Build type (`OFFICIAL`, `BETA`, etc.) |
+| `{maintainer}` | Maintainer name (or `<a href="...">` link if `MAINTAINER_LINK_<device>` is set) |
+| `{date}` | Build date (`December 15, 2026`) |
+| `{size}` | Formatted zip size (`2.4 GB`) |
+| `{filename}` / `{md5}` | ROM zip filename and MD5 checksum |
+| `{boot}` | Automatic note when release-signed partition IMGs are included (`imgs.zip` / `.img` files) |
+| `{device_note}` | Optional per-device callout from `telegram/note-<device>.html` or `TG_NOTE_<device>` |
+| `{whatsnew}` | Combined **What's new** section (`{source_changes}` + `{device_changes}`, capped by `TG_CHANGES_MAX`) |
+| `{joke}` | Random developer one-liner (only shown when `POST_JOKES=ENABLED` in `release.conf`) |
+| `{tags}` | Hashtags from `PROJECT_TAGS` (e.g., `#Alch3myOS #grizzly`) |
 
-Send it to your own test chat:
+---
 
-    upload test
+## Inline Buttons (`tools/release.conf`)
+
+Configure button rows separated by `|` in `TG_BUTTONS` (or per-device `TG_BUTTONS_<device>`):
+
+- Built-in buttons: `download`, `boot` (`🧩 IMGs` — auto-added when boot images are linked), `file` (`📦 ROM zip`), `source`, `device`, `flash`, `support`, `donate`
+- Custom buttons: `TG_LINK_news=https://t.me/...` + `TG_LABEL_news=📣 News`
+
+---
+
+## Maintainer Walkthrough
+
+1. **Create a Bot & Channel Admin (once):**
+   - Message `@BotFather` -> `/newbot` -> copy your bot token.
+   - Add the bot as an admin in your release channel with **Post messages** (plus **Pin messages** if `TG_PIN=yes` and **Edit messages of others** if `TG_REPOST=edit`).
+   - Create a private Telegram group with just you and the bot for test posts.
+2. **Configure Local Credentials (never committed to Git):**
+   ```bash
+   source build/envsetup.sh
+   upload --setup
+   ```
+   Saves `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, and `TELEGRAM_TEST_CHAT_ID` to `~/.config/alch3my/release.conf`.
+3. **Run Pre-Flight Check & Preview (sends nothing):**
+   ```bash
+   upload --doctor
+   upload check grizzly
+   ```
+4. **Send a Live Preview to Your Private Test Group:**
+   ```bash
+   upload test grizzly
+   ```
+5. **Release & Announce:**
+   ```bash
+   upload
+   ```

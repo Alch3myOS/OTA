@@ -11,14 +11,24 @@ import select
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 HOST = "frs.sourceforge.net"
-SSH_OPTS = ["-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=6"]
+_CTL_DIR = tempfile.gettempdir()
+_CTL_PATH = os.path.join(_CTL_DIR, "alch3my_sf_%r@%h:%p")
+SSH_OPTS = [
+    "-o", "ServerAliveInterval=30",
+    "-o", "ServerAliveCountMax=6",
+    "-o", "ControlMaster=auto",
+    "-o", "ControlPath=" + _CTL_PATH,
+    "-o", "ControlPersist=120",
+]
 TTY = sys.stdout.isatty()
 COLOR = TTY and not os.environ.get("NO_COLOR")
 R, B, DIM = ("\033[0m", "\033[1m", "\033[2m") if COLOR else ("", "", "")
 TRUECOLOR = os.environ.get("COLORTERM", "").lower() in ("truecolor", "24bit")
+ANSI_RE = re.compile(r"\033\[[0-9;]*m")
 
 
 def _fg(rgb, c256):
@@ -42,6 +52,32 @@ class UploadError(Exception):
     pass
 
 
+def _truncate_ansi(line, max_cols):
+    """Truncate `line` to `max_cols` visible characters while preserving ANSI sequences."""
+    if max_cols <= 0:
+        return ""
+    vis = 0
+    out = []
+    pos = 0
+    for m in ANSI_RE.finditer(line):
+        chunk = line[pos:m.start()]
+        if vis + len(chunk) >= max_cols:
+            out.append(chunk[:max(0, max_cols - vis)])
+            out.append(R)
+            return "".join(out)
+        out.append(chunk)
+        vis += len(chunk)
+        out.append(m.group(0))
+        pos = m.end()
+    rem = line[pos:]
+    if vis + len(rem) > max_cols:
+        out.append(rem[:max(0, max_cols - vis)])
+        out.append(R)
+    else:
+        out.append(rem)
+    return "".join(out)
+
+
 def human(n):
     for unit in ("B", "KB", "MB", "GB"):
         if n < 1000 or unit == "GB":
@@ -55,7 +91,9 @@ def clock(s):
 
 
 def remote_dir(project, folder):
-    return "/home/frs/project/%s/%s" % (project, folder.strip("/"))
+    clean = folder.strip("/")
+    base = "/home/frs/project/%s" % project
+    return "%s/%s" % (base, clean) if clean else base
 
 
 def tree(project, folder, names):
@@ -76,10 +114,12 @@ def ensure_folders(user, project, folder, quiet=False):
     Returns (ok, message)."""
     if not shutil.which("sftp"):
         return False, "no sftp here"
-    base = remote_dir(project, "")
     parts = [p for p in folder.strip("/").split("/") if p]
+    if not parts:
+        return True, "ready"
+    base = "/home/frs/project/%s/" % project
     levels = [base + "/".join(parts[:i]) for i in range(1, len(parts) + 1)]
-    batch = "".join("-mkdir %s\n" % l for l in levels) + "ls -1 %s\n" % levels[-1]
+    batch = "".join('-mkdir "%s"\n' % l for l in levels) + 'ls -1 "%s"\n' % levels[-1]
     r = _sftp(user, batch, 120)
     if r is None:
         return False, "SourceForge didn't answer"
@@ -89,19 +129,31 @@ def ensure_folders(user, project, folder, quiet=False):
     return True, "ready"
 
 
-def _sftp(user, batch, timeout=60):
+def _sftp(user, batch, timeout=60, retries=2):
     if not shutil.which("sftp"):
         return None
-    try:
-        return subprocess.run(["sftp", "-b", "-"] + SSH_OPTS + ["-o", "ConnectTimeout=20", "%s@%s" % (user, HOST)],
-                              input=batch, text=True, capture_output=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return None
+    last = None
+    for attempt in range(retries + 1):
+        try:
+            last = subprocess.run(
+                ["sftp", "-b", "-"] + SSH_OPTS + ["-o", "ConnectTimeout=20", "%s@%s" % (user, HOST)],
+                input=batch,
+                text=True,
+                capture_output=True,
+                timeout=timeout,
+            )
+            if last.returncode == 0:
+                return last
+        except subprocess.TimeoutExpired:
+            last = None
+        if attempt < retries:
+            time.sleep(2 * (attempt + 1))
+    return last
 
 
 def check_login(user):
     """(ok, message): can we log in to SourceForge with this user and an SSH key?"""
-    r = _sftp(user, "pwd\n", 45)
+    r = _sftp(user, "pwd\n", 45, retries=1)
     if r is None:
         return False, "no sftp here, or SourceForge didn't answer"
     if r.returncode != 0:
@@ -111,9 +163,9 @@ def check_login(user):
 
 def verify(user, project, folder, files):
     """Checks every file is on SourceForge at its full size. Returns a list of problems."""
-    r = _sftp(user, "ls -l %s\n" % remote_dir(project, folder), 90)
+    r = _sftp(user, 'ls -l "%s"\n' % remote_dir(project, folder), 90, retries=2)
     if r is None or r.returncode != 0:
-        return None  # couldn't look; not the same as a bad upload
+        return None
     sizes = {}
     for line in r.stdout.splitlines():
         parts = line.split(None, 8)
@@ -152,17 +204,24 @@ def pick_tool(tool="auto"):
     return tool
 
 
-def send(files, dest, tool="auto"):
+def send(files, dest, tool="auto", retries=2):
     """Copies files to dest (user@host:/folder/) over SSH, one bar per file. Raises UploadError."""
     tool = pick_tool(tool)
     total, t0 = sum(os.path.getsize(f) for f in files), time.time()
     for n, f in enumerate(files, 1):
         size = os.path.getsize(f)
         bar = Bar("%d/%d" % (n, len(files)), os.path.basename(f), size)
-        if tool == "rsync":
-            rc, said = _rsync(f, dest, bar)
-        else:
-            rc, said = _scp(f, dest, bar)
+        rc, said = 1, ""
+        for attempt in range(retries + 1):
+            if tool == "rsync":
+                rc, said = _rsync(f, dest, bar, checksum=(attempt > 0))
+            else:
+                rc, said = _scp(f, dest, bar)
+            if rc == 0:
+                break
+            if attempt < retries:
+                bar.note("connection dropped (exit %d); retrying (%d/%d)..." % (rc, attempt + 1, retries))
+                time.sleep(3 * (attempt + 1))
         if rc != 0:
             bar.fail()
             hint = "Run upload again: rsync picks up where it stopped." if tool == "rsync" else \
@@ -183,8 +242,8 @@ class Bar:
         self.count, self.name, self.size = count, name, size
         self.pct, self.done, self.speed, self.eta = 0, 0, "", ""
         self.t0, self.frame, self.drawn, self.logged = time.time(), 0, False, -10
-        cols = shutil.get_terminal_size((80, 24)).columns
-        self.w = max(12, min(36, cols - 48))
+        self.cols = shutil.get_terminal_size((80, 24)).columns
+        self.w = max(10, min(36, self.cols - 48))
         print("\n %s%s%s  %s%s%s  %s%s%s" % (DIM, count, R, B, name, R, DIM, human(size), R))
 
     def update(self, pct=None, done=None, speed=None, eta=None):
@@ -196,7 +255,7 @@ class Bar:
             self.speed = speed
         if eta is not None:
             self.eta = eta
-        if not TTY:  # a log: one line every 10%
+        if not TTY:
             if self.pct >= self.logged + 10 or (self.pct == 100 and self.logged < 100):
                 self.logged = self.pct - self.pct % 10
                 print("   %3d%%  %s of %s  %s%s" % (self.pct, human(self.done), human(self.size), self.speed,
@@ -220,6 +279,7 @@ class Bar:
         if not TTY:
             return
         self.frame += 1
+        cols = shutil.get_terminal_size((self.cols, 24)).columns
         if final:
             took = time.time() - self.t0
             pct = self.pct if failed else 100
@@ -235,6 +295,7 @@ class Bar:
                 tail += "  %s·%s  %s left" % (DIM, R, self.eta)
             line = "   %s%s%s  %s  %s%3d%%%s  %s" % (GREEN, self.SPIN[self.frame % len(self.SPIN)], R,
                                                   self._bar(self.pct, GREEN), B, self.pct, R, tail)
+        line = _truncate_ansi(line, max(20, cols - 1))
         sys.stdout.write("\r" + line + "\033[K")
         sys.stdout.flush()
         self.drawn = True
@@ -284,7 +345,7 @@ def _pump(fd, bar, parse, proc):
         if r:
             try:
                 chunk = os.read(fd, 4096)
-            except OSError:  # the pty closes with EIO when the tool exits
+            except OSError:
                 chunk = b""
             if not chunk:
                 break
@@ -302,7 +363,6 @@ def _pump(fd, bar, parse, proc):
         else:
             bar.tick()
             if proc.poll() is not None and not r:
-                # the tool has exited; drain what's left
                 try:
                     rest = os.read(fd, 65536)
                 except OSError:
@@ -313,7 +373,7 @@ def _pump(fd, bar, parse, proc):
     return "\n".join(said[-3:])
 
 
-def _rsync(f, dest, bar):
+def _rsync(f, dest, bar, checksum=False):
     def parse(line):
         m = RSYNC_LINE.match(line)
         if not m:
@@ -322,7 +382,10 @@ def _rsync(f, dest, bar):
         bar.update(int(m.group(2)), int(re.sub(r"[,.]", "", m.group(1))), _speed(m.group(3)), clock(h * 3600 + mi * 60 + s))
         return True
 
-    cmd = ["rsync", "-a", "--partial", "--info=progress2", "-e", "ssh " + " ".join(SSH_OPTS), f, dest]
+    cmd = ["rsync", "-a", "--partial", "--inplace", "--info=progress2"]
+    if checksum:
+        cmd.append("--checksum")
+    cmd += ["-e", "ssh " + " ".join(SSH_OPTS), f, dest]
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     bar.update(0, 0)
     said = _pump(p.stdout.fileno(), bar, parse, p)

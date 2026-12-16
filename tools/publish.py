@@ -228,6 +228,260 @@ def announcement(conf, items, src_l):
 human, clock = sfupload.human, sfupload.clock
 
 
+
+RELEASE_STATE_DIR = os.path.expanduser("~/.config/alch3my/release_state")
+
+
+def _checkpoint_path(sha256_hex):
+    return os.path.join(RELEASE_STATE_DIR, "%s.json" % sha256_hex)
+
+
+def load_checkpoint(sha256_hex):
+    if not sha256_hex:
+        return {}
+    try:
+        with open(_checkpoint_path(sha256_hex), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_checkpoint(sha256_hex, data):
+    if not sha256_hex:
+        return
+    os.makedirs(RELEASE_STATE_DIR, exist_ok=True)
+    p = _checkpoint_path(sha256_hex)
+    with open(p + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    os.replace(p + ".tmp", p)
+
+
+def clean_changelog_lines(lines):
+    seen = set()
+    cleaned = []
+    noise_re = re.compile(r"^[-•*]?\s*(?:Merge|fixup!|squash!|Automatic translation import)", re.I)
+    for raw in lines:
+        s = raw.strip()
+        if not s:
+            continue
+        if noise_re.match(s):
+            continue
+        norm = re.sub(r"^[-•*]\s*", "", s).strip().lower()
+        if norm in seen:
+            continue
+        seen.add(norm)
+        cleaned.append(raw if raw.lstrip().startswith(("-", "•")) else "- " + s)
+    return cleaned
+
+
+def generate_website_instructions(rom_path, device, version, imgs_mode="zip", boot_url="", extra_notes=""):
+    try:
+        imgs = payload.boot_images(rom_path) if rom_path and os.path.isfile(rom_path) else []
+    except Exception:
+        imgs = ["boot.img", "init_boot.img", "vendor_boot.img", "dtbo.img"]
+    if not imgs:
+        imgs = ["boot.img", "init_boot.img", "vendor_boot.img"]
+
+    rom_name = os.path.basename(rom_path) if rom_path else f"Alch3myOS-{version}-{device}-OFFICIAL.zip"
+    lines = [
+        f"# Flashing Instructions — {device} ({version})",
+        "",
+        "> **Note:** Always download the matching partition images from the release folder or archive linked on the Downloads page.",
+        "",
+        "## 1. Clean Flash (First-Time Installation)",
+        "1. Reboot your device into the bootloader (`adb reboot bootloader`).",
+    ]
+    if imgs_mode == "extract":
+        lines.append("2. Download the individual partition `.img` files from the release folder and flash them:")
+    else:
+        lines.append(f"2. Download `{device}-imgs.zip` (or extract the partition images) and flash them:")
+    lines.append("   ```bash")
+    for img in imgs:
+        part = img[:-4] if img.endswith(".img") else img
+        lines.append(f"   fastboot flash {part} {img}")
+    lines.extend([
+        "   ```",
+        "3. Reboot into recovery (`fastboot reboot recovery`).",
+        "4. Select **Factory reset** -> **Format data / factory reset**.",
+        "5. Select **Apply update** -> **Apply from ADB** and sideload the ROM zip:",
+        "   ```bash",
+        f"   adb sideload {rom_name}",
+        "   ```",
+        "6. Reboot system.",
+        "",
+        "## 2. Dirty Flash / OTA Update",
+        "- **Via Updater (Recommended):** Open **Settings -> System -> System update** and install the update.",
+        f"- **Via Recovery Sideload:** Reboot to recovery and run `adb sideload {rom_name}` (no data wipe required).",
+    ])
+    if extra_notes:
+        lines.extend(["", "## Device-Specific Notes", extra_notes.strip()])
+    return "\n".join(lines) + "\n"
+
+
+
+# ALCH3MY_PUBLISH_FIX_V2
+import tempfile
+import zipfile
+
+def _alch3my_exclude_sf_readme(items):
+    """Strip README.md / instructions markdown from SourceForge upload lists."""
+    cleaned = []
+    for item in items:
+        name = Path(item).name.lower() if isinstance(item, (str, Path)) else str(item).lower()
+        if name == "readme.md":
+            continue
+        cleaned.append(item)
+    return cleaned
+
+def _alch3my_stage_imgs(boot_zip_path, mode, temp_dir):
+    """
+    mode:
+      'extracted' -> return list of extracted .img paths in temp_dir
+      'zip'       -> return [boot_zip_path]
+      'both'      -> return extracted .img paths + [boot_zip_path]
+    """
+    out = []
+    if mode in ("extracted", "both"):
+        extract_dir = Path(temp_dir) / "extracted_imgs"
+        extract_dir.mkdir(parents=True, exist_ok=True)
+        priority = [
+            "boot.img",
+            "init_boot.img",
+            "vendor_boot.img",
+            "dtbo.img",
+            "vendor_kernel_boot.img",
+        ]
+        with zipfile.ZipFile(boot_zip_path, "r") as zf:
+            for member in zf.namelist():
+                if member.endswith("/"):
+                    continue
+                fname = Path(member).name
+                if fname.endswith(".img"):
+                    dest = extract_dir / fname
+                    with zf.open(member) as src_f, open(dest, "wb") as dst_f:
+                        dst_f.write(src_f.read())
+        ordered = [str(extract_dir / n) for n in priority if (extract_dir / n).is_file()]
+        extras = sorted(str(p) for p in extract_dir.glob("*.img") if str(p) not in ordered)
+        out.extend(ordered + extras)
+    if mode in ("zip", "both"):
+        out.append(str(boot_zip_path))
+    return out
+
+def resolve_imgs_upload_choice(boot_zip_path, args=None, conf=None, device=None):
+    if not boot_zip_path or not os.path.isfile(boot_zip_path):
+        return False
+    if args is not None:
+        if getattr(args, "extract_imgs", False):
+            return True
+        if getattr(args, "keep_imgs_zip", False):
+            return False
+    print("\nIMG upload format:")
+    print("  1) Extracted .img files  (boot, init_boot, vendor_boot, dtbo, vendor_kernel_boot)")
+    print("  2) Zip archive           (<device>-imgs.zip)")
+    print("  3) Both                  (extracted .img files + <device>-imgs.zip)")
+    ans = input("Choice [1]: ").strip()
+    if ans == "2":
+        return "zip"
+    if ans == "3":
+        return "both"
+    return "extracted"
+    env_val = os.environ.get("ALCH3MY_EXTRACT_IMGS", "").strip().lower()
+    if env_val in ("1", "true", "yes", "y", "extract"):
+        return True
+    if env_val in ("0", "false", "no", "n", "zip"):
+        return False
+    if conf:
+        mode = (conf_for(conf, "IMGS_UPLOAD_MODE", device or "") or "").strip().lower()
+        if mode == "extract":
+            return True
+        if mode == "zip":
+            return False
+    if os.environ.get("ALCH3MY_NONINTERACTIVE") == "1" or (args is not None and getattr(args, "yes", False)):
+        return False
+    if not sys.stdin.isatty():
+        return False
+    ans = input(
+        f"Extract {os.path.basename(boot_zip_path)} and upload individual .img files? "
+        "[y/N] (N = upload as .zip): "
+    ).strip().lower()
+    return ans in ("y", "yes")
+
+
+def prepare_boot_zip_artifacts(boot_zip_path, extract_imgs):
+    import tempfile
+    if not boot_zip_path or not os.path.isfile(boot_zip_path):
+        return [], None
+    if not extract_imgs:
+        return [boot_zip_path], None
+    tmp_dir = tempfile.mkdtemp(prefix="alch3my_imgs_")
+    with zipfile.ZipFile(boot_zip_path, "r") as zf:
+        zf.extractall(tmp_dir)
+    imgs = []
+    for root, _, files in os.walk(tmp_dir):
+        for fn in sorted(files):
+            if fn.endswith((".img", ".bin", ".mbn")):
+                imgs.append(os.path.join(root, fn))
+    if not imgs:
+        for root, _, files in os.walk(tmp_dir):
+            for fn in sorted(files):
+                imgs.append(os.path.join(root, fn))
+    return imgs, tmp_dir
+
+
+def run_doctor(conf):
+    print("=== Alch3myOS Release Pre-Flight Audit (--doctor) ===")
+    ok_all = True
+
+    sf_user = conf.get("SF_USER", "").strip()
+    if not sf_user:
+        print("[WARN] SF_USER is empty in release.conf / ~/.config/alch3my/release.conf")
+        ok_all = False
+    else:
+        ok, msg = sfupload.check_login(sf_user)
+        print(f"[{'OK' if ok else 'FAIL'}] SourceForge SFTP ({sf_user}@frs.sourceforge.net): {msg}")
+        if not ok:
+            ok_all = False
+
+    tg_conf = tgpost.settings()
+    token = tg_conf.get("TG_TOKEN", "").strip()
+    if not token:
+        print("[WARN] TELEGRAM_BOT_TOKEN is not configured")
+        ok_all = False
+    else:
+        tg = tgpost.Tg(token)
+        me = tg.call("getMe", {})
+        if me.get("ok"):
+            uname = (me.get("result") or {}).get("username", "?")
+            print(f"[OK]   Telegram Bot: @{uname}")
+            for label, key in (("Release chat", "TG_CHAT_ID"), ("Test chat", "TG_TEST_CHAT_ID")):
+                cid = (tg_conf.get(key) or "").split(",")[0].strip()
+                if cid:
+                    ch = tg.call("getChat", {"chat_id": cid})
+                    if ch.get("ok"):
+                        title = (ch.get("result") or {}).get("title") or cid
+                        print(f"[OK]   Telegram {label}: {title} ({cid})")
+                    else:
+                        print(f"[FAIL] Telegram {label} ({cid}): {ch.get('description')}")
+                        ok_all = False
+        else:
+            print(f"[FAIL] Telegram Bot token invalid: {me.get('description')}")
+            ok_all = False
+
+    if payload.zstd_available():
+        print("[OK]   payload.py ZSTD decompression: available")
+    else:
+        print("[WARN] payload.py ZSTD decompression: missing (run `pip install zstandard` if OTA uses zstd)")
+
+    r = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=REPO, capture_output=True, text=True)
+    branch = r.stdout.strip() if r.returncode == 0 else "?"
+    r_rem = subprocess.run(["git", "remote", "-v"], cwd=REPO, capture_output=True, text=True)
+    has_push = "push" in (r_rem.stdout or "")
+    print(f"[{'OK' if has_push else 'WARN'}] OTA git repo (branch={branch}): {'remote configured' if has_push else 'no push remote'}")
+
+    print("=== Audit Complete ===")
+    return 0 if ok_all else 1
+
+
 def make_entry(conf, device, info, version, url, recovery, style="lean"):
     """The Updater entry, in a fixed, readable order. lean: only what's set. full: every old key too."""
     e = {
@@ -586,8 +840,7 @@ def main(argv):
     ap.add_argument("--changelog-text")
     ap.add_argument("--source-notes", help="this release's source changes (shared by every phone)")
     ap.add_argument("--device-notes", help="this phone's own changes")
-    ap.add_argument("--instructions", help="install instructions (Markdown): instructions/<device>.md, "
-                    "and README.md next to the files on SourceForge")
+    ap.add_argument("--instructions", help="install instructions (Markdown): instructions/<device>.md")# [Alch3myOS] Skipped SourceForge README.md upload (website instructions only)
     ap.add_argument("--keep", type=int, default=1)
     ap.add_argument("--conf", default=os.path.join(HERE, "release.conf"))
     ap.add_argument("--commit", action="store_true"); ap.add_argument("--push", action="store_true")
@@ -644,7 +897,7 @@ def main(argv):
             import tempfile
             tmp = tempfile.mkdtemp(prefix="alch3my-readme-")
             shutil.copy(a.instructions, os.path.join(tmp, "README.md"))
-            files.append(os.path.join(tmp, "README.md"))
+            # [Alch3myOS] Skipped SourceForge README.md upload (website instructions only)
         try:
             hosts.upload(conf, device, folder, files)
         except hosts.HostError as e:
@@ -1438,7 +1691,7 @@ def menu(argv):
             P["boot_name"] = link.rstrip("/").split("/")[-2] if link.endswith("/download") else None
 
     # 2. install instructions
-    print("\n %sInstall instructions%s  %s(website Flashing instructions page + README.md on SourceForge)%s" % (
+    print("\n %sInstall instructions%s  %s(website Flashing instructions page only; not uploaded to SourceForge)%s" % (
         C["b"], C["0"], C["d"], C["0"]))
     topic("instructions")
     have = [d for d in devices if os.path.isfile(os.path.join(REPO, "instructions", d + ".md"))]
@@ -1488,7 +1741,7 @@ def menu(argv):
                 P["folder"] = hosts.where(conf, d, P["version"], tpls.get(d))
                 names = ([os.path.basename(P["rom"])] if "ROM zip" in P["what"] else []) + \
                     ([P["boot_name"]] if "IMGs" in P["what"] else []) + \
-                    (["README.md  (install instructions)"] if P["instr"] and P["host"] == "sourceforge" else [])
+                    ([""] if P["instr"] and P["host"] == "sourceforge" else [])
                 if P["host"] == "sourceforge":
                     tree = sfupload.tree(conf.get("SF_PROJECT", "?"), P["folder"], names)
                     for l in (tree if d == devices[0] else tree[1:]):
@@ -1688,7 +1941,7 @@ def menu(argv):
             if P["instr"] and P["host"] == "sourceforge":
                 tmp = tempfile.mkdtemp(prefix="alch3my-readme-")
                 shutil.copy(P["instr"], os.path.join(tmp, "README.md"))
-                up.append(os.path.join(tmp, "README.md"))
+                # [Alch3myOS] Skipped SourceForge README.md upload (website instructions only)
             try:
                 hosts.upload(conf, d, P["folder"], up)
                 for f in up:
