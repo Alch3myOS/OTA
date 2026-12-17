@@ -161,6 +161,17 @@ def check_login(user):
     return True, "ok"
 
 
+def check_project(user, project):
+    """(ok, message): can this user open the project's file area (is it a member)?"""
+    r = _sftp(user, 'ls -1 "%s"\n' % remote_dir(project, ""), 60, retries=1)
+    if r is None:
+        return False, "no sftp here, or SourceForge didn't answer"
+    if r.returncode != 0:
+        return False, ("%s can't open the %s project's files: ask its admin to add you "
+                       "(Admin > User Permissions, Release Technician)" % (user, project))
+    return True, "%s can upload to %s" % (user, project)
+
+
 def verify(user, project, folder, files):
     """Checks every file is on SourceForge at its full size. Returns a list of problems."""
     r = _sftp(user, 'ls -l "%s"\n' % remote_dir(project, folder), 90, retries=2)

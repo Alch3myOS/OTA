@@ -199,12 +199,13 @@ upload            # or: upload grizzly
    - **Dry run:** shows everything it would do and changes nothing. Try this first.
 3. **What to upload:** the ROM zip, the IMGs, or both. The IMGs are the boot images
    (`boot`, `init_boot`, `vendor_boot`, `dtbo`, `vendor_kernel_boot`), taken out of the ROM zip
-   itself, so they're the release-signed ones, and zipped as `<device>-imgs.zip`. The website's
-   **IMGs** button links to it.
-4. **Install instructions:** keep the phone's published ones, write the standard ones, or edit
-   them. See [Flashing instructions](#flashing-instructions).
-5. **Links in the Updater:** the buttons under the update (Telegram group, forum, donations,
-   firmware...). Change them for one phone or every phone; they're saved for next time.
+   itself, so they're the release-signed ones. They go up as one `<device>-imgs.zip` (the
+   website's and the Updater's **IMGs** button links it), as the separate `.img` files (on
+   SourceForge the button opens the folder), or both: `IMGS_UPLOAD_MODE` in `tools/release.conf`,
+   else it asks.
+4. **Install instructions:** keep the phone's published ones (an empty file doesn't count), write
+   the standard ones, or edit them. See [Flashing instructions](#flashing-instructions).
+5. **Links in the Updater:** the buttons under the update (Telegram group, forum, donations). Change them for one phone or every phone; they're saved for next time.
 6. **Where it goes:** the plan for each phone, from your setup:
    - `Enter`: it's right
    - `f`: another folder, this time
@@ -215,9 +216,27 @@ upload            # or: upload grizzly
 9. **Checks:** nothing changes until these pass, or you say carry on anyway.
    - the build is newer than what phones have (or the Updater won't offer it)
    - the upload login works
-   - git can push
+   - git can push (no write access? carry on: it commits, then offers a pull request from your
+     fork, the same as `upload --pr`)
 10. **Go.** It uploads with a progress bar, writes the JSON, changelogs and instructions,
     commits, pushes, and posts. Phones see it in Settings > System > Updater within a few minutes.
+
+### Running it again
+
+Each build remembers what's done (in `~/.config/alch3my/release_state/`). If something stopped
+halfway, run `upload` again: files that already went up to the same place aren't sent again, and
+a release that was posted to Telegram isn't posted twice. `--reupload` and `--repost` do them
+anyway.
+
+### Before your first release
+
+```sh
+upload --doctor
+```
+
+checks everything without changing anything: git, pushing to the OTA repo, every published JSON,
+each of your phones' upload login (and on SourceForge, that you're a member of the project), how
+the IMGs go up, the Telegram bot and chats, and zstd.
 
 ### In one command
 
@@ -248,12 +267,15 @@ Each release has two parts:
   phone's Updater shows.
 
 `upload` writes both from the last few days of commits (`CHANGELOG_DAYS`, default 4), split
-by repo: device, kernel and vendor repos count as device changes, everything else as source.
+by repo: device, kernel and vendor repos count as device changes; source changes come only from
+the core repos in `SOURCE_CHANGELOG_REPOS` (frameworks/base, Settings, ArcaniumUI, Launcher3,
+vendor/extras, vendor/alch3my). Merges, fixups, translation imports and repeats are left out.
 At each part you can:
 
 - `Enter`: use them
 - `r`: remake them
-- `e`: edit them in your editor
+- `e`: edit them in your editor (device changes only: source changes come from the commits, and
+  a `Source changes:` section in your own notes is dropped)
 - `n`: none
 
 Keep them short and in plain words: they're read by users.
@@ -274,10 +296,12 @@ The Telegram post's **Source changelog** and **Device changelog** buttons go to 
 ## Flashing instructions
 
 `instructions/<device>.md` is what the website's flashing page shows for that phone
-(`alch3myos.github.io/install.html?device=grizzly`), and what `upload` puts next to the files on
-SourceForge as their README. `upload` offers standard steps (clean install from stock, and
-updating), written for that phone and its stock build. Choose "Edit them" to change them; they're
-plain Markdown.
+(`alch3myos.github.io/install.html?device=grizzly`). With `SF_UPLOAD_README=yes` it also goes up
+next to the files on SourceForge as their README. `upload` offers standard steps (clean install
+from stock, and updating), written for that phone and its stock build: the `fastboot` lines are the
+partition images the ROM zip's payload really has, and the IMGs step matches how they were
+uploaded (unzip the zip, or download the `.img` files). `INSTALL_NOTE_<device>` adds a note at the
+end. Choose "Edit them" to change them; they're plain Markdown.
 
 ---
 
@@ -415,8 +439,12 @@ Two files. Later lines win, and `KEY_<device>` wins over `KEY` for one phone.
 | `OTA_BRANCH` | the branch the Updater reads (`17`) |
 | `CHANGELOG_DAYS` | how many days of commits the changelog covers (4) |
 | `MAINTAINER_<device>` | who maintains each phone |
-| `TELEGRAM`, `FORUM`, `PAYPAL`, `GAPPS`, `FIRMWARE`, `MODEM`, `BOOTLOADER`, `RECOVERY` | the Updater's buttons |
+| `TELEGRAM`, `FORUM`, `PAYPAL`, `RECOVERY` | the Updater's buttons (`RECOVERY` = a fixed IMGs link) |
 | `BOOT_ZIP_NAME_FORMAT` | the IMGs zip's name (`{device}-imgs.zip`; also `{version}` `{date}` `{rom}`) |
+| `IMGS_UPLOAD_MODE` | how the IMGs go up: `ask`, `zip`, `extract` (separate `.img` files) or `both` |
+| `SF_UPLOAD_README` | `yes`: the flashing steps also go up as README.md on SourceForge (default `no`) |
+| `SOURCE_CHANGELOG_REPOS` | the repos source changes come from |
+| `INSTALL_NOTE_<device>` | a note at the end of that phone's flashing steps |
 | `TG_BUTTONS`, `TG_LABEL_x`, `TG_LINK_x` | the post's buttons |
 | `TG_DOWNLOAD` | `website` (default: the Download button opens the phone's card on the website) or `direct` (the zip) |
 | `TG_CHANGES_MAX` | lines of What's new from each changelog (5; 0 = none) |
@@ -459,8 +487,9 @@ python3 vendor/OTA/tools/publish.py out/target/product/grizzly/Alch3myOS-1.2-gri
 | `--upload` | upload where your setup says for that phone |
 | `--url URL` / `--boot-url URL` | the links, when the files are already uploaded (leave out `--upload`) |
 | `--boot-zip FILE` | the IMGs zip: uploaded, linked in the Updater and on the website |
-| `--changelog FILE` | notes with `Source changes:` / `Device changes:` sections |
-| `--source-notes FILE` / `--device-notes FILE` | each part from its own file |
+| `--imgs-mode zip\|extract\|both` | how `--boot-zip` goes up (default `IMGS_UPLOAD_MODE`, else zip) |
+| `--changelog FILE` | your notes; only their `Device changes:` count |
+| `--device-notes FILE` | this phone's changes from their own file |
 | `--git-changelog SRC` | make the notes from the last `CHANGELOG_DAYS` days of commits in the tree `SRC` |
 | `--instructions FILE` | the flashing steps (Markdown) |
 | `--where FOLDER` | another folder on the host, this time |
@@ -468,6 +497,9 @@ python3 vendor/OTA/tools/publish.py out/target/product/grizzly/Alch3myOS-1.2-gri
 | `--post` | post to Telegram |
 | `--out DIR` | write the results to `DIR` and change nothing here |
 | `--check` | check every `builds/*/*.json` loads in the Updater |
+| `--reupload` / `--repost` | upload / post again although this build already was |
+| `--doctor` | check the whole setup, change nothing |
+| `--pr` | push the committed release, or open a pull request from your fork |
 | `--setup` | the first-time setup |
 | `--yes [phone]` | release your phones' newest builds with no questions (checks first) |
 
@@ -481,7 +513,9 @@ the header of `tools/telegram.py` describes the file.
 | it says | do this |
 |---|---|
 | `git doesn't know who you are` | `upload --setup` (it asks), or `git config --global user.name/user.email` |
-| `can't push to GitHub` | ask the lead for write access to the OTA repo, log in with `gh auth login` or an SSH key; meanwhile it's committed in `vendor/OTA` |
+| `can't push to GitHub` | `upload --pr` opens a pull request from your fork (needs `gh auth login`); or ask the lead for write access. Meanwhile it's committed in `vendor/OTA` |
+| `Already uploaded on …` | it went up in an earlier run; `--reupload` sends it again |
+| `can't open the alch3myos project's files` | ask the project admin to add your SourceForge account (Admin > User Permissions) |
 | `SourceForge login failed` | add your SSH key at SourceForge > Account > SSH Settings, and ask to be added to the project |
 | `… can't make public download links` | that rclone remote can't share; use Drive, OneDrive, Dropbox, MEGA or pCloud |
 | `rclone can't open gdrive:` | `rclone config reconnect gdrive:` (the login expired) |

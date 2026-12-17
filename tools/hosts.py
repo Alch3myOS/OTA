@@ -245,6 +245,17 @@ def link(conf, device, version, folder, filename, planned=False):
     raise HostError("%s is uploaded by hand: pass its link with --url (or --boot-url)" % filename)
 
 
+def folder_link(conf, device, version, folder):
+    """A web page listing the folder's files, where the host has one (else "")."""
+    h = host_of(conf, device)
+    if h == "sourceforge" and conf.get("SF_PROJECT"):
+        return "https://sourceforge.net/projects/%s/files/%s/" % (conf["SF_PROJECT"], folder.strip("/"))
+    if h == "server":
+        base = server_url(conf, device, version).rstrip("/")
+        return base + "/" if base else ""
+    return ""
+
+
 def direct(url):
     """A share link as a link that downloads the file itself: the phone's Updater can't click through
     Google Drive's "can't scan this file for viruses" page."""
