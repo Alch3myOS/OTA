@@ -1,0 +1,33 @@
+name: Telegram Release Post
+
+on:
+  push:
+    branches: ["17"]
+    paths:
+      - "**.json"
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout OTA repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Find updated device JSONs
+        id: changed
+        run: |
+          FILES=$(git diff --name-only HEAD~1 HEAD | grep '\.json$' || true)
+          echo "files=$FILES" >> "$GITHUB_OUTPUT"
+
+      - name: Post release to Alch3myOS
+        if: steps.changed.outputs.files != ''
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_DISCUSSION: ${{ secrets.TELEGRAM_DISCUSSION_ID }}
+        run: |
+          for f in ${{ steps.changed.outputs.files }}; do
+            python3 telegram.py --json "$f"
+          done

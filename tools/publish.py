@@ -872,6 +872,137 @@ def post_card(device, entry, src_l, dev_l, info=None):
     return rc
 
 
+UPSTREAM_OTA_REPO = "Alch3myOS/OTA"
+UPSTREAM_OTA_BRANCH = "17"
+UPSTREAM_OTA_URL = "https://github.com/Alch3myOS/OTA.git"
+
+
+def print_pr_walkthrough(fork_user=None, branch_name=None, device=None):
+    """Print a beginner-friendly reminder + step-by-step PR walkthrough for vendor/OTA."""
+    branch = branch_name or (f"release-{device}" if device else "17")
+    owner = fork_user or "<your-github-username>"
+    compare_url = f"https://github.com/{UPSTREAM_OTA_REPO}/compare/{UPSTREAM_OTA_BRANCH}...{owner}:{branch}?expand=1"
+    print("")
+    print("=" * 72)
+    print("  REMINDER: DON'T FORGET TO OPEN A PULL REQUEST ON Alch3myOS/OTA")
+    print("=" * 72)
+    print("Your release commit has been pushed to your fork (only Pyrtle93 &")
+    print("Libra420T have direct push privileges on Alch3myOS/OTA branch 17).")
+    print("")
+    print("How to open a Pull Request (step-by-step walkthrough):")
+    print("  1. Open this link in your browser (or go to your fork on GitHub):")
+    print(f"     {compare_url}")
+    print("  2. Click the green 'Create pull request' button.")
+    print(f"  3. Make sure the base repo is '{UPSTREAM_OTA_REPO}' and base branch is '{UPSTREAM_OTA_BRANCH}'.")
+    print(f"  4. Make sure the head repo is '{owner}/OTA' and compare branch is '{branch}'.")
+    print("  5. Review the changed files (builds/<variant>/<device>.json and")
+    print("     changelogs/<device>.txt) to verify everything looks right.")
+    print("  6. Click 'Create pull request' again to submit it for review.")
+    print("  7. Once Pyrtle93 or Libra420T merges your PR, your build goes live!")
+    print("")
+    print("Shortcut (if you have GitHub CLI `gh` installed):")
+    print(f"  gh pr create --repo {UPSTREAM_OTA_REPO} --base {UPSTREAM_OTA_BRANCH} --fill")
+    print("=" * 72)
+    print("")
+
+
+def _run_git(cmd, cwd, check=False):
+    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, check=check)
+
+
+def _get_gh_user():
+    if not shutil.which("gh"):
+        return None
+    r = subprocess.run(["gh", "api", "user", "-q", ".login"], capture_output=True, text=True)
+    if r.returncode == 0 and r.stdout.strip():
+        return r.stdout.strip()
+    return None
+
+
+def _ensure_ota_repo_present(ota_dir):
+    """Check if vendor/OTA is cloned; if not, warn and optionally fork + clone it."""
+    if os.path.isdir(os.path.join(ota_dir, ".git")):
+        return True
+    print("")
+    print("[WARN] vendor/OTA is NOT cloned in your trees!")
+    print(f"[WARN] Expected repository at: {ota_dir}")
+    if not sys.stdin.isatty():
+        print(f"[INFO] Run: git clone -b {UPSTREAM_OTA_BRANCH} {UPSTREAM_OTA_URL} {ota_dir}")
+        return False
+    ans = input("Fork Alch3myOS/OTA to your GitHub account and clone it into vendor/OTA now? [Y/n]: ").strip().lower()
+    if ans in ("n", "no"):
+        print("[INFO] Skipping auto-fork/clone.")
+        return False
+    os.makedirs(os.path.dirname(os.path.abspath(ota_dir)), exist_ok=True)
+    if shutil.which("gh"):
+        print("[INFO] Forking and cloning Alch3myOS/OTA via GitHub CLI (`gh`)...")
+        r = subprocess.run(["gh", "repo", "fork", UPSTREAM_OTA_REPO, "--clone=true", "--", ota_dir])
+        if r.returncode == 0 and os.path.isdir(os.path.join(ota_dir, ".git")):
+            _run_git(["git", "checkout", UPSTREAM_OTA_BRANCH], cwd=ota_dir)
+            _run_git(["git", "fetch", "upstream", UPSTREAM_OTA_BRANCH], cwd=ota_dir)
+            _run_git(["git", "rebase", f"upstream/{UPSTREAM_OTA_BRANCH}"], cwd=ota_dir)
+            print("[OK]   Forked, cloned, and synced vendor/OTA cleanly!")
+            return True
+    print("[WARN] Could not auto-fork with `gh` (is GitHub CLI installed and logged in?).")
+    print("       Manual setup:")
+    print(f"         1. Fork https://github.com/{UPSTREAM_OTA_REPO} on GitHub.")
+    print(f"         2. git clone -b {UPSTREAM_OTA_BRANCH} https://github.com/<your-user>/OTA.git {ota_dir}")
+    print(f"         3. git -C {ota_dir} remote add upstream {UPSTREAM_OTA_URL}")
+    return False
+
+
+def sync_fork_and_push_pr(ota_dir, device=None, version=None):
+    """Push OTA commit directly if permitted, otherwise auto-fork, sync branch, push to fork, and open PR walkthrough."""
+    if not _ensure_ota_repo_present(ota_dir):
+        return 1
+
+    r_rem = _run_git(["git", "remote"], cwd=ota_dir)
+    remotes = set((r_rem.stdout or "").split())
+    if "upstream" not in remotes:
+        _run_git(["git", "remote", "add", "upstream", UPSTREAM_OTA_URL], cwd=ota_dir)
+
+    print(f"[INFO] Syncing with upstream {UPSTREAM_OTA_REPO} ({UPSTREAM_OTA_BRANCH})...")
+    _run_git(["git", "fetch", "upstream", UPSTREAM_OTA_BRANCH], cwd=ota_dir)
+    r_rb = _run_git(["git", "rebase", f"upstream/{UPSTREAM_OTA_BRANCH}"], cwd=ota_dir)
+    if r_rb.returncode != 0:
+        _run_git(["git", "rebase", "--abort"], cwd=ota_dir)
+        print("[WARN] Rebase had conflicts; continuing on current branch.")
+
+    r_push = _run_git(["git", "push", "upstream", f"HEAD:{UPSTREAM_OTA_BRANCH}"], cwd=ota_dir)
+    if r_push.returncode == 0:
+        print(f"[OK]   Pushed directly to {UPSTREAM_OTA_REPO} ({UPSTREAM_OTA_BRANCH}).")
+        return 0
+
+    print(f"[INFO] No direct push access to {UPSTREAM_OTA_REPO} — switching to Fork + Pull Request flow.")
+    gh_user = _get_gh_user()
+    branch_name = f"release/{device}-{version}" if (device and version) else (f"release/{device}" if device else "ota-release")
+    _run_git(["git", "checkout", "-B", branch_name], cwd=ota_dir)
+
+    fork_remote = "origin"
+    if shutil.which("gh"):
+        r_fork = subprocess.run(["gh", "repo", "fork", UPSTREAM_OTA_REPO, "--remote=true", "--remote-name=fork"], cwd=ota_dir)
+        if r_fork.returncode == 0:
+            fork_remote = "fork"
+
+    r_fp = _run_git(["git", "push", "-u", fork_remote, branch_name, "--force-with-lease"], cwd=ota_dir)
+    if r_fp.returncode == 0:
+        print(f"[OK]   Pushed branch '{branch_name}' to your fork ({fork_remote})!")
+        if shutil.which("gh"):
+            ans = input(f"Open the Pull Request on {UPSTREAM_OTA_REPO} automatically right now? [Y/n]: ").strip().lower() if sys.stdin.isatty() else "n"
+            if ans not in ("n", "no"):
+                head_ref = f"{gh_user}:{branch_name}" if gh_user else branch_name
+                r_pr = subprocess.run(["gh", "pr", "create", "--repo", UPSTREAM_OTA_REPO, "--base", UPSTREAM_OTA_BRANCH, "--head", head_ref, "--fill"], cwd=ota_dir)
+                if r_pr.returncode == 0:
+                    print("[OK]   Pull Request created on Alch3myOS/OTA!")
+                    return 0
+        print_pr_walkthrough(fork_user=gh_user, branch_name=branch_name, device=device)
+        return 0
+
+    print("[WARN] Could not push to your fork automatically.")
+    print_pr_walkthrough(fork_user=gh_user, branch_name=branch_name, device=device)
+    return 1
+
+
 def main(argv):
     ap = argparse.ArgumentParser(add_help=True)
     ap.add_argument("zip", nargs="?")
@@ -897,7 +1028,13 @@ def main(argv):
     ap.add_argument("--days", type=int, help="how many days of commits --git-changelog covers "
                     "(default CHANGELOG_DAYS in release.conf, else 4)")
     ap.add_argument("--setup", action="store_true")
+    ap.add_argument("--doctor", action="store_true", help="verify SourceForge, Telegram, zstd, and OTA git setup")
     a = ap.parse_args(argv)
+    if getattr(a, 'doctor', False):
+        _cfg = getattr(a, 'conf', None) or os.path.join(HERE, 'release.conf')
+        return sys.exit(run_doctor(load_conf(_cfg) if 'load_conf' in globals() else None))
+    if getattr(a, 'pr', False):
+        return sys.exit(sync_fork_and_push_pr(REPO, getattr(a, 'device', None)))
     if a.setup:
         return setup()
     if a.check:
