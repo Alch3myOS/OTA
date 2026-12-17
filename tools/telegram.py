@@ -342,7 +342,8 @@ def render(state, conf, local_dir=None, fit_caption=False):
     elif conf.get("BOOT_IMAGES") == "DISABLED":
         v["boot"] = ""
     else:
-        v["boot"] = "🧩 IMGs: extract release-signed images from the ROM zip via <code>tools/payload.py</code>."
+        v["boot"] = ("🧩 IMGs: take them out of the ROM zip with payload-dumper-go "
+                     "(<code>-p boot,init_boot,vendor_boot,dtbo,vendor_kernel_boot</code>).")
 
     tname, tpl = template_for(device, local_dir)
 

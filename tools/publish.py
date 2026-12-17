@@ -70,6 +70,7 @@ import subprocess
 import sys
 import time
 import zipfile
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sfupload  # noqa: E402
@@ -318,8 +319,6 @@ def generate_website_instructions(rom_path, device, version, imgs_mode="zip", bo
 
 
 # ALCH3MY_PUBLISH_FIX_V2
-import tempfile
-import zipfile
 
 def _alch3my_exclude_sf_readme(items):
     """Strip README.md / instructions markdown from SourceForge upload lists."""
@@ -489,7 +488,7 @@ def strip_user_source_changelog(text):
     in_source = False
     for line in text.splitlines():
         hdr = line.strip().rstrip(":").lower()
-        if False:  # [Alch3myOS] User-supplied source changelogs disabled
+        if hdr == "source changes":  # users may only supply device changes
             in_source = True
             continue
         if hdr == "device changes":
@@ -834,10 +833,14 @@ def make_notes(src, device, days, target_dir=None):
               for f in (os.listdir(os.path.join(REPO, "builds", v))
                         if os.path.isdir(os.path.join(REPO, "builds", v)) else [])]
     repos = git_changelog(src, device, time.time() - days * 86400, target_dir, others)
+    conf = load_conf(os.path.join(HERE, "release.conf"))
     groups = {"Source changes:": [], "Device changes:": []}
     seen = set()
     for proj, commits in repos:
-        side = groups["Device changes:" if is_device_side(proj) else "Source changes:"]
+        device_side = is_device_side(proj)
+        if not device_side and not is_core_source_repo(proj, conf):
+            continue  # Source changes come from the core repos only (SOURCE_CHANGELOG_REPOS)
+        side = groups["Device changes:" if device_side else "Source changes:"]
         for _, s in commits:
             if s.lower() not in seen:
                 seen.add(s.lower())
@@ -1016,6 +1019,8 @@ def main(argv):
     ap.add_argument("--changelog", help="notes; a file with Source changes:/Device changes: sections is split")
     ap.add_argument("--changelog-text")
     ap.add_argument("--device-notes", help="this phone's own changes")
+    # Internal: the source changes upload makes from the core repos' commits (never typed in).
+    ap.add_argument("--source-notes", help=argparse.SUPPRESS)
     ap.add_argument("--instructions", help="install instructions (Markdown): instructions/<device>.md")# [Alch3myOS] Skipped SourceForge README.md upload (website instructions only)
     ap.add_argument("--keep", type=int, default=1)
     ap.add_argument("--conf", default=os.path.join(HERE, "release.conf"))
@@ -1029,12 +1034,14 @@ def main(argv):
                     "(default CHANGELOG_DAYS in release.conf, else 4)")
     ap.add_argument("--setup", action="store_true")
     ap.add_argument("--doctor", action="store_true", help="verify SourceForge, Telegram, zstd, and OTA git setup")
+    ap.add_argument("--pr", action="store_true",
+                    help="push the committed OTA update, or open a pull request from your fork")
     a = ap.parse_args(argv)
     if getattr(a, 'doctor', False):
         _cfg = getattr(a, 'conf', None) or os.path.join(HERE, 'release.conf')
         return sys.exit(run_doctor(load_conf(_cfg) if 'load_conf' in globals() else None))
-    if getattr(a, 'pr', False):
-        return sys.exit(sync_fork_and_push_pr(REPO, getattr(a, 'device', None)))
+    if a.pr:
+        return sys.exit(sync_fork_and_push_pr(REPO, a.device))
     if a.setup:
         return setup()
     if a.check:
@@ -1130,7 +1137,7 @@ def main(argv):
     changed = [jpath]
 
     # changelog
-    text = a.changelog_text or (read(a.changelog) if a.changelog else "")
+    text = strip_user_source_changelog(a.changelog_text or (read(a.changelog) if a.changelog else ""))
     if not text.strip() and not (a.source_notes or a.device_notes) and a.git_changelog:
         days = a.days or int(conf.get("CHANGELOG_DAYS") or 4)
         text, repos = make_notes(a.git_changelog, device, days, a.target_dir)
@@ -1141,7 +1148,7 @@ def main(argv):
                     f.write("%s\n%s\n" % (proj, "".join("  %s %s\n" % c for c in commits)))
             print(" wrote %s" % full)
     src_l, dev_l, other_l = split_notes(text)
-    if False:  # [Alch3myOS] User-supplied source changelogs disabled
+    if a.source_notes:
         src_l = [l for l in bullets(read(a.source_notes)) if l.strip() and l.strip() != SOURCE]
     if a.device_notes:
         dev_l = [l for l in bullets(read(a.device_notes)) if l.strip() and l.strip() != DEVICE]
@@ -1249,7 +1256,7 @@ GUIDES = {
   Keep the published ones   what instructions/<phone>.md says now.
   Edit them         opens them in your editor (nano unless EDITOR says otherwise); plain Markdown.""",
     "links": """The buttons under the update in the phone's Updater (empty ones aren't shown):
-  Telegram group, Forum / XDA thread, Donations, GApps, Modem, Bootloader, Firmware.
+  Telegram group, Forum / XDA thread, Donations.
   e) edit, then for each: Enter keeps it, a link changes it, - removes it.
   For one phone or every phone; saved for next time (in ~/.config/alch3my/release.conf).
   The IMGs button is filled in for you when you upload them.""",
@@ -1283,9 +1290,11 @@ GUIDES = {
     "manual": """By hand: upload the files anywhere you like (a browser upload is fine). upload makes them
   (the ROM zip, and the boot images zip next to it in out/), then asks for each one's link.
   Use a link that downloads the file itself, so the phone's Updater can fetch it.""",
-    "source": """Source changes: what changed for EVERY phone this release (frameworks, Settings, ArcaniumUI...).
-  Written once in changelogs/source.txt; another maintainer releasing the same version reuses it.
-  Enter  use them      r  remake from recent commits      e  edit      n  none
+    "source": """Source changes: what changed for EVERY phone this release, made from the commits to the
+  core repos (SOURCE_CHANGELOG_REPOS in tools/release.conf: frameworks, Settings, ArcaniumUI...).
+  They can't be typed in. Written once in changelogs/source.txt; another maintainer releasing the
+  same version reuses it.
+  Enter  use them      r  remake from recent commits      n  none
   Keep each line short and in plain words, one change per line, starting with "• ".""",
     "device": """Device changes: only this phone's (device tree, kernel, vendor blobs).
   The Updater shows them under the source changes; the website's Device changelog shows them.
@@ -1477,8 +1486,9 @@ def show_lines(lines, limit=10):
         print("   %s... and %d more%s" % (C["d"], len(lines) - limit, C["0"]))
 
 
-def notes_step(title, sub, path, lines, remake, days, note=""):
-    """One changelog part: shows it, lets you use, remake, edit or drop it. Returns the file or None."""
+def notes_step(title, sub, path, lines, remake, days, note="", editable=True):
+    """One changelog part: shows it, lets you use, remake, edit or drop it. Returns the file or None.
+    Not editable (the source changes): they come from the core repos' commits only."""
     def save(ls):
         with open(path, "w", encoding="utf-8") as f:
             f.write("\n".join(ls).strip() + "\n" if ls else "")
@@ -1491,9 +1501,9 @@ def notes_step(title, sub, path, lines, remake, days, note=""):
         if note:
             print("   %s%s%s" % (C["g"], note, C["0"]))
         show_lines(ls) if ls else print("   %s(none)%s" % (C["d"], C["0"]))
-        a = ask("Enter) use %s   r) remake from the last %d days   e) edit   n) none   ?) help  >"
-                % ("them" if ls else "nothing", days)).lower()
-        if a == "e":
+        a = ask("Enter) use %s   r) remake from the last %d days%s   n) none   ?) help  >"
+                % ("them" if ls else "nothing", days, "   e) edit" if editable else "")).lower()
+        if a == "e" and editable:
             edit(path)
             note = ""
             continue
@@ -1989,8 +1999,9 @@ def menu(argv):
             start, note = shared[1], "✔ already published for this release (%s): every phone shows the same" % shared[0].split(" - ")[0]
         else:
             start, note = built[first][0], ""
-        src_file = notes_step("Source changes", "the same for every phone", os.path.join(ph[first]["out"], "source-notes.txt"),
-                              start, lambda: remake(first, "src"), days, note)
+        src_file = notes_step("Source changes", "the same for every phone, from the core repos",
+                              os.path.join(ph[first]["out"], "source-notes.txt"),
+                              start, lambda: remake(first, "src"), days, note, editable=False)
         for d in devices:
             ph[d]["dev_file"] = notes_step("Device changes", "%s only" % ph[d]["facts"]["model"],
                                            os.path.join(ph[d]["out"], d + "-device-notes.txt"),
