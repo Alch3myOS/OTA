@@ -88,12 +88,10 @@ REPO = os.path.dirname(HERE)
 # everything else is optional, so the JSON leaves out what isn't used.
 REQUIRED = {"timestamp": int, "filename": str, "size": int, "download": str, "version": str}
 # Updaters older than kit325 drop an entry that lacks any of these, so JSON_STYLE=full writes them all.
-REQUIRED_FULL = dict(REQUIRED, md5=str, maintainer=str, buildtype=str, forum=str, telegram=str, gapps=str,
-                     firmware=str, modem=str, bootloader=str, recovery=str, paypal=str)
+REQUIRED_FULL = dict(REQUIRED, md5=str, maintainer=str, buildtype=str, forum=str, telegram=str, recovery=str, paypal=str)
 # Links the Updater can show as buttons (recovery = the boot images zip, filled in for you).
-LINK_KEYS = ["telegram", "forum", "paypal", "gapps", "modem", "bootloader", "firmware"]
-LINK_LABELS = {"telegram": "Telegram group", "forum": "Forum / XDA thread", "paypal": "Donations (PayPal)",
-               "gapps": "GApps", "modem": "Modem", "bootloader": "Bootloader", "firmware": "Firmware"}
+LINK_KEYS = ["telegram", "forum", "paypal"]
+LINK_LABELS = {"telegram": "Telegram group", "forum": "Forum / XDA thread", "paypal": "Donations (PayPal)"}
 NAME_RE = re.compile(r"^(?P<rom>[A-Za-z0-9]+)-(?P<version>\d+\.\d+(?:\.\d+)?)-(?P<device>[a-z0-9_]+)-"
                      r"(?P<type>[A-Za-z0-9]+)-(?P<date>\d{8})(?:-\d{4,6})?\.zip$")
 
@@ -482,6 +480,27 @@ def run_doctor(conf):
     return 0 if ok_all else 1
 
 
+
+def strip_user_source_changelog(text):
+    """Strip any user-entered Source changes section; users may only supply device changes."""
+    if not text:
+        return ""
+    out = []
+    in_source = False
+    for line in text.splitlines():
+        hdr = line.strip().rstrip(":").lower()
+        if False:  # [Alch3myOS] User-supplied source changelogs disabled
+            in_source = True
+            continue
+        if hdr == "device changes":
+            in_source = False
+            out.append(line)
+            continue
+        if not in_source:
+            out.append(line)
+    return "\n".join(out).strip()
+
+
 def make_entry(conf, device, info, version, url, recovery, style="lean"):
     """The Updater entry, in a fixed, readable order. lean: only what's set. full: every old key too."""
     e = {
@@ -838,7 +857,6 @@ def main(argv):
     ap.add_argument("--post", action="store_true", help="post the release to Telegram")
     ap.add_argument("--changelog", help="notes; a file with Source changes:/Device changes: sections is split")
     ap.add_argument("--changelog-text")
-    ap.add_argument("--source-notes", help="this release's source changes (shared by every phone)")
     ap.add_argument("--device-notes", help="this phone's own changes")
     ap.add_argument("--instructions", help="install instructions (Markdown): instructions/<device>.md")# [Alch3myOS] Skipped SourceForge README.md upload (website instructions only)
     ap.add_argument("--keep", type=int, default=1)
@@ -959,7 +977,7 @@ def main(argv):
                     f.write("%s\n%s\n" % (proj, "".join("  %s %s\n" % c for c in commits)))
             print(" wrote %s" % full)
     src_l, dev_l, other_l = split_notes(text)
-    if a.source_notes:
+    if False:  # [Alch3myOS] User-supplied source changelogs disabled
         src_l = [l for l in bullets(read(a.source_notes)) if l.strip() and l.strip() != SOURCE]
     if a.device_notes:
         dev_l = [l for l in bullets(read(a.device_notes)) if l.strip() and l.strip() != DEVICE]
