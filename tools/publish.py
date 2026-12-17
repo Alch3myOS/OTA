@@ -501,6 +501,33 @@ def strip_user_source_changelog(text):
     return "\n".join(out).strip()
 
 
+DEFAULT_SOURCE_CHANGELOG_REPOS = [
+    "frameworks/base",
+    "packages/apps/Settings",
+    "packages/apps/ArcaniumUI",
+    "packages/apps/Launcher3",
+    "vendor/extras",
+    "vendor/alch3my",
+]
+
+
+def get_source_changelog_repos(conf=None):
+    """Return the prioritized list of repo paths for the Source changelog."""
+    raw = (conf or {}).get("SOURCE_CHANGELOG_REPOS", "").strip()
+    if raw:
+        return [r.strip().strip("/") for r in re.split(r"[\s,]+", raw) if r.strip()]
+    return list(DEFAULT_SOURCE_CHANGELOG_REPOS)
+
+
+def is_core_source_repo(rel_path, conf=None):
+    """True if rel_path matches one of the configured core Source changelog repos."""
+    norm = (rel_path or "").replace("\\", "/").strip("/")
+    for allowed in get_source_changelog_repos(conf):
+        if norm == allowed or norm.startswith(allowed + "/"):
+            return True
+    return False
+
+
 def make_entry(conf, device, info, version, url, recovery, style="lean"):
     """The Updater entry, in a fixed, readable order. lean: only what's set. full: every old key too."""
     e = {
