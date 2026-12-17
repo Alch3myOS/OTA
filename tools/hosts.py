@@ -81,6 +81,24 @@ def server_url(conf, device, version):
 
 
 # ---------------------------------------------------------------- checks
+def sf_hint(why):
+    """What to do about a SourceForge login that failed, from what ssh said."""
+    w = why.lower()
+    if "permission denied" in w or "publickey" in w:
+        return ("SourceForge didn't take any key this computer offered. Check: SF_USER is your "
+                "SourceForge username; the key on SourceForge > Account > SSH Settings is this "
+                "computer's (cat ~/.ssh/id_ed25519.pub or id_rsa.pub); a key with a passphrase "
+                "needs `ssh-add` first, since uploads can't type it; a key added in the last few "
+                "minutes may not work yet")
+    if "host key" in w:
+        return ("SourceForge's host key changed or can't be checked: "
+                "ssh-keygen -R frs.sourceforge.net, then run this again")
+    if "could not resolve" in w or "timed out" in w or "unreachable" in w or "refused" in w:
+        return "this computer can't reach frs.sourceforge.net right now (network or firewall)"
+    return ("see the whole answer with: echo pwd | sftp -v -b - USER@frs.sourceforge.net, "
+            "and check your key is on SourceForge > Account > SSH Settings")
+
+
 def check(conf, device):
     """(ok, message): can this phone's files be uploaded right now?"""
     h = host_of(conf, device)
@@ -88,9 +106,13 @@ def check(conf, device):
         user = conf_for(conf, "SF_USER", device)
         if not user:
             return False, "no SourceForge username (SF_USER)"
+        if "@" in user:
+            return False, ("SF_USER is %s, an email address: it needs your SourceForge username "
+                           "(sourceforge.net > your avatar > Account). Fix it with: upload --setup" % user)
         ok, why = sfupload.check_login(user)
-        return ok, ("SourceForge login works (%s)" % user) if ok else \
-            "SourceForge login failed: %s. Add your SSH key: SourceForge > Account > SSH Settings" % why
+        if ok:
+            return True, "SourceForge login works (%s)" % sfupload.login(user)
+        return False, "SourceForge login failed for %s: %s. %s" % (sfupload.login(user), why, sf_hint(why))
     if h == "rclone":
         if not shutil.which("rclone"):
             return False, "rclone isn't installed: https://rclone.org/install/ (or: sudo apt install rclone)"

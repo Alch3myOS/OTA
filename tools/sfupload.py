@@ -23,6 +23,10 @@ SSH_OPTS = [
     "-o", "ControlMaster=auto",
     "-o", "ControlPath=" + _CTL_PATH,
     "-o", "ControlPersist=120",
+    # sftp -b and uploads can't answer "are you sure you want to continue connecting?", so the
+    # first ever login failed with just "Connection closed". Trust the key the first time and
+    # still refuse one that changes later.
+    "-o", "StrictHostKeyChecking=accept-new",
 ]
 TTY = sys.stdout.isatty()
 COLOR = TTY and not os.environ.get("NO_COLOR")
@@ -50,6 +54,22 @@ EIGHTHS = " ▏▎▍▌▋▊▉"
 
 class UploadError(Exception):
     pass
+
+
+def login(user):
+    """The name to log in with: SourceForge usernames are lower case."""
+    return (user or "").strip().lower()
+
+
+_NOISE = re.compile(r"(?i)^(connection closed\.?|couldn't read packet|subsystem request failed|"
+                    r"debug\d?:|warning: permanently added)")
+
+
+def reason(stderr, fallback="login failed"):
+    """The line that says why: sftp ends with "Connection closed", which never does."""
+    lines = [l.strip() for l in (stderr or "").splitlines() if l.strip()]
+    useful = [l for l in lines if not _NOISE.match(l)]
+    return (useful or lines or [fallback])[-1]
 
 
 def _truncate_ansi(line, max_cols):
@@ -124,8 +144,7 @@ def ensure_folders(user, project, folder, quiet=False):
     if r is None:
         return False, "SourceForge didn't answer"
     if r.returncode != 0:
-        err = (r.stderr.strip().splitlines() or ["sftp failed"])[-1]
-        return False, err
+        return False, reason(r.stderr, "sftp failed")
     return True, "ready"
 
 
@@ -136,7 +155,7 @@ def _sftp(user, batch, timeout=60, retries=2):
     for attempt in range(retries + 1):
         try:
             last = subprocess.run(
-                ["sftp", "-b", "-"] + SSH_OPTS + ["-o", "ConnectTimeout=20", "%s@%s" % (user, HOST)],
+                ["sftp", "-b", "-"] + SSH_OPTS + ["-o", "ConnectTimeout=20", "%s@%s" % (login(user), HOST)],
                 input=batch,
                 text=True,
                 capture_output=True,
@@ -157,7 +176,7 @@ def check_login(user):
     if r is None:
         return False, "no sftp here, or SourceForge didn't answer"
     if r.returncode != 0:
-        return False, (r.stderr.strip().splitlines() or ["login failed"])[-1]
+        return False, reason(r.stderr)
     return True, "ok"
 
 
@@ -194,7 +213,7 @@ def verify(user, project, folder, files):
 
 def upload(user, project, folder, files, tool="auto"):
     """Uploads files into project/folder with the Alch3myOS bar. Raises UploadError."""
-    dest = "%s@%s:%s/" % (user, HOST, remote_dir(project, folder))
+    dest = "%s@%s:%s/" % (login(user), HOST, remote_dir(project, folder))
     print(" Uploading with %s to %s/%s/" % (pick_tool(tool), project, folder.strip("/")))
     send(files, dest, tool)
     problems = verify(user, project, folder, files)

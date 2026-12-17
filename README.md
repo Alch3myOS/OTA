@@ -554,7 +554,7 @@ the header of `tools/telegram.py` describes the file.
 | `… clash with Alch3myOS/OTA's latest` | an older release commit of yours that was never pushed: `git -C vendor/OTA log`, then drop it |
 | `Already uploaded on …` | it went up in an earlier run; `--reupload` sends it again |
 | `can't open the alch3myos project's files` | ask the project admin to add your SourceForge account (Admin > User Permissions) |
-| `SourceForge login failed` | add your SSH key at SourceForge > Account > SSH Settings, and ask to be added to the project |
+| `SourceForge login failed` | the message says why and what to do. Usually: SF_USER must be your SourceForge username, not your email; the key on SourceForge > Account > SSH Settings must be this computer's; a key with a passphrase needs `ssh-add` first; a key added a few minutes ago may not work yet. To see the whole answer: `echo pwd \| sftp -v -b - USER@frs.sourceforge.net` |
 | `… can't make public download links` | that rclone remote can't share; use Drive, OneDrive, Dropbox, MEGA or pCloud |
 | `rclone can't open gdrive:` | `rclone config reconnect gdrive:` (the login expired) |
 | `can't log in to … without a password` | `ssh-copy-id you@yourserver` |
