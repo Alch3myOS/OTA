@@ -17,14 +17,18 @@ Every maintainer releases the same way, from any build machine, uploading wherev
 
 ```sh
 . build/envsetup.sh
-upload --setup        # once per build machine
+upload --setup        # once per build machine (also signs in the GitHub CLI if you need it)
+upload --doctor       # before a release: checks everything, changes nothing
 m bacon               # build
 upload                # release it (or: upload --yes, no questions)
 upload check          # any time: see the Telegram post (upload test sends it to your test group)
 ```
 
 `upload --setup` asks a few questions and checks each answer. `upload` then does the rest:
-it uploads the build, updates the phones' Updater and the website, and posts to Telegram.
+it uploads the build, updates the phones' Updater and the website, and GitHub posts it to
+Telegram when it lands. No push access to this repo? Nothing changes for you: `upload` opens a
+pull request from your fork instead, and it goes live once a lead merges it (see
+[Releasing without push access](#releasing-without-push-access)).
 
 ### Stuck? Type `?`
 
@@ -165,7 +169,12 @@ shows where they are, and asks for each download link once you've uploaded them.
 ## Telegram
 
 Every maintainer's release post looks the same: its text and picture are in this repo
-(see [The Telegram post](#the-telegram-post)). What's yours is which bot posts and where.
+(see [The Telegram post](#the-telegram-post)).
+
+**GitHub posts every release** (`TG_POST_FROM=github`, the default) when it lands on branch 17,
+pushed by a lead or merged from a pull request, with the project's bot. So you don't need a bot
+token to release; say no to Telegram in setup. Set up your own bot only to try the post in a
+test group (`upload test`), as below.
 
 1. **The bot.** Use the project's bot (ask the lead for its token), or make your own: in
    Telegram, talk to **@BotFather**, send `/newbot`, and copy the token.
@@ -220,6 +229,29 @@ upload            # or: upload grizzly
      fork, the same as `upload --pr`)
 10. **Go.** It uploads with a progress bar, writes the JSON, changelogs and instructions,
     commits, pushes, and posts. Phones see it in Settings > System > Updater within a few minutes.
+
+### Releasing without push access
+
+Only the project leads push to this repo. Everyone else releases through a pull request, and
+`upload` does all of it:
+
+1. **Once:** `upload --setup` sees you can't push and sets up the GitHub CLI: it tells you how to
+   install it (`sudo apt install gh`), signs you in (`gh auth login`) and lets git push with that
+   login. `upload --doctor` shows "releases go to pull requests from your fork" when it's ready.
+2. **Each release:** run `upload` (or `upload --yes`) as usual. It uploads your files and writes the
+   Updater JSON, changelog and flashing steps like for everyone, then forks Alch3myOS/OTA to your
+   account (once), pushes the release to a `release/<phone>-<version>` branch there, and opens the
+   pull request with the template filled in. Your own `vendor/OTA` branch doesn't change.
+3. **Then:** the pull request is checked automatically (every JSON loads, the build is newer than
+   what phones have, the download and IMGs links download). A lead merges it, and phones see the
+   update within minutes; GitHub posts it to Telegram then.
+
+Ran `upload` again for the same build (a fix after review)? The upload isn't repeated, and the
+same pull request is updated. Committed without a pull request? `upload --pr` sends it.
+
+Before every release `upload` also brings `vendor/OTA` up to date with Alch3myOS/OTA, so a
+release that landed meanwhile can't make the push fail, and it finds the OTA remote by its
+address (a `repo sync` checkout calls it `gh`, a clone `origin`).
 
 ### Running it again
 
@@ -409,9 +441,13 @@ Set it up once (project lead):
    - `TELEGRAM_ALERT_CHAT_ID` (optional): the maintainers' chat, for problems
    - `TELEGRAM_TEST_CHAT_ID` (optional): a test chat, for "Run workflow" tests
 2. Make sure Actions are on: Settings > Actions > General > Allow all actions.
-3. In `tools/release.conf`, set `TG_POST_FROM=github`, commit and push.
+3. `tools/release.conf` has `TG_POST_FROM=github`. `upload --doctor` (run by a lead, who can see
+   the repo's secrets) says whether they're there.
 
-From then on `upload` (and `upload --yes`) push and leave the post to GitHub. To post a phone's
+Releases merged from pull requests are posted the same way: a merge is a push to branch 17.
+Pull requests themselves are checked by `.github/workflows/pr-check.yml` (`tools/ci.py --pr`):
+no secrets, nothing posted, safe for forks. From then on `upload` (and `upload --yes`) push and
+leave the post to GitHub. To post a phone's
 latest release again, or test it: Actions > "Release check and post" > Run workflow, its codename,
 and `test` or `post` (the button shows once the workflow is on the repo's default branch).
 
@@ -513,7 +549,9 @@ the header of `tools/telegram.py` describes the file.
 | it says | do this |
 |---|---|
 | `git doesn't know who you are` | `upload --setup` (it asks), or `git config --global user.name/user.email` |
-| `can't push to GitHub` | `upload --pr` opens a pull request from your fork (needs `gh auth login`); or ask the lead for write access. Meanwhile it's committed in `vendor/OTA` |
+| `can't push to GitHub` / `gh isn't signed in` | `upload --setup` sets up the GitHub CLI; then your releases go to pull requests from your fork. Already committed: `upload --pr` |
+| `vendor/OTA has changes that aren't committed` | `git -C vendor/OTA status`: commit or undo them, then run upload again |
+| `… clash with Alch3myOS/OTA's latest` | an older release commit of yours that was never pushed: `git -C vendor/OTA log`, then drop it |
 | `Already uploaded on …` | it went up in an earlier run; `--reupload` sends it again |
 | `can't open the alch3myos project's files` | ask the project admin to add your SourceForge account (Admin > User Permissions) |
 | `SourceForge login failed` | add your SSH key at SourceForge > Account > SSH Settings, and ask to be added to the project |
@@ -537,11 +575,18 @@ the header of `tools/telegram.py` describes the file.
 
 1. Add their phones to `tools/release.conf` (`MAINTAINER_<device>=TheirName`) and to the
    website's device list (the `devices` list in the `SITE` block of each website page).
-2. Give them write access to this repo on GitHub.
-3. If they'll use SourceForge: add their account to the project (Admin > User Permissions).
-4. If they post with the project's bot: send them its token privately.
+2. If they'll use SourceForge: add their account to the project (Admin > User Permissions).
+   `upload --doctor` tells them when it's done.
+3. No write access needed: their releases come as pull requests. Give write access only to
+   people who should release without review.
 
 They then `repo sync`, run `upload --setup`, and release with `upload`.
+
+**Reviewing a release pull request**
+
+The "Release pull request check" on it says whether every JSON loads, the build is newer than
+what phones have, and the links download; a warning means it changes more than builds/,
+changelogs/ and instructions/. Merge it, and phones get the update and GitHub posts it.
 
 **Changing the look of every post**
 
@@ -551,5 +596,6 @@ Everyone gets it on their next `repo sync vendor/OTA`.
 
 **One official channel**
 
-Set `TELEGRAM_CHAT_ID=@yourchannel` in `tools/release.conf` and share the bot token with
-maintainers; then they only need the token in setup.
+With GitHub posting (the default), the channel is the `TELEGRAM_CHAT_ID` secret and nobody else
+needs the bot token. With `TG_POST_FROM=local`, set `TELEGRAM_CHAT_ID=@yourchannel` in
+`tools/release.conf` and share the token with maintainers who can push.

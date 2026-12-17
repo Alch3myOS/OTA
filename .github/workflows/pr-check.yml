@@ -1,0 +1,27 @@
+# Alch3myOS: checks a maintainer's release pull request before a lead merges it (tools/ci.py --pr):
+#   every Updater JSON loads, each new build is newer than what phones have, and its download and
+#   IMGs links really download (retried while a new upload reaches the mirrors). It posts nothing
+#   and uses no secrets, so it runs safely on pull requests from forks. Telegram posts the release
+#   once it's merged (release.yml, TG_POST_FROM=github).
+name: Release pull request check
+
+on:
+  pull_request:
+    branches: ["17"]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check the release
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python3 tools/ci.py --pr "$BASE_SHA"

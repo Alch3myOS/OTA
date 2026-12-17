@@ -434,14 +434,15 @@ def run_doctor(conf):
     line("OK" if name and email else "FAIL",
          "git commits as %s <%s>" % (name, email) if name and email else "git has no name/email (upload --setup)")
     branch = conf.get("OTA_BRANCH", "17")
-    try:
-        r = subprocess.run(["git", "-C", REPO, "push", "--dry-run", "-q", "origin", "HEAD:%s" % branch],
-                           capture_output=True, text=True, timeout=60)
-        can_push = r.returncode == 0
-    except subprocess.TimeoutExpired:
-        can_push = False
-    line("OK" if can_push else "WARN", "OTA repo: can push to branch %s" % branch if can_push else
-         "OTA repo: can't push to branch %s: releases end in a pull request (upload --pr)" % branch)
+    can_push, _ = can_push_ota(conf)
+    if can_push:
+        line("OK", "OTA repo: can push to branch %s (remote %s)" % (branch, ota_remote()))
+    else:
+        gh_ok, who = gh_status()
+        line("OK" if gh_ok else "FAIL",
+             "OTA repo: no push access, so releases go to pull requests from your fork (gh: %s)" % who
+             if gh_ok else "OTA repo: no push access, and %s, so a release can't reach phones "
+             "(upload --setup sets it up)" % who)
 
     bad = []
     for root, _, files in os.walk(os.path.join(REPO, "builds")):
@@ -480,7 +481,17 @@ def run_doctor(conf):
     tg_conf = tgpost.settings()
     token = tg_conf.get("TG_TOKEN", "").strip()
     if github_posts(conf):
-        line("OK", "Telegram: GitHub posts releases (TG_POST_FROM=github)")
+        r = subprocess.run(["gh", "secret", "list", "--repo", UPSTREAM_OTA_REPO], capture_output=True, text=True) \
+            if shutil.which("gh") else None
+        if r is not None and r.returncode == 0:
+            have = {l.split()[0] for l in r.stdout.splitlines() if l.strip()}
+            missing = [k for k in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID") if k not in have]
+            line("OK" if not missing else "FAIL",
+                 "Telegram: GitHub posts releases when they land" if not missing else
+                 "Telegram: GitHub posts releases, but Alch3myOS/OTA has no %s secret "
+                 "(Settings > Secrets and variables > Actions)" % " or ".join(missing))
+        else:
+            line("OK", "Telegram: GitHub posts releases when they land (TG_POST_FROM=github)")
     elif not token:
         line("WARN", "Telegram isn't set up, so releases aren't posted (upload --setup)")
     else:
@@ -1006,56 +1017,197 @@ def _ensure_ota_repo_present(ota_dir):
     return False
 
 
-def sync_fork_and_push_pr(ota_dir, device=None, version=None):
-    """Push OTA commit directly if permitted, otherwise auto-fork, sync branch, push to fork, and open PR walkthrough."""
+# ------------------------------------------------------------------ the OTA repo on GitHub
+def ota_remote():
+    """The remote that points at Alch3myOS/OTA. repo sync names it after the manifest's remote
+    (gh), a clone calls it origin; with none, it's added as upstream."""
+    names = []
+    for line in _git(REPO, "remote", "-v").splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and re.search(r"[:/]alch3myos/ota(\.git)?/?$", parts[1].lower()):
+            if parts[0] not in names:
+                names.append(parts[0])
+    for preferred in ("origin", "upstream", "gh"):
+        if preferred in names:
+            return preferred
+    if names:
+        return names[0]
+    subprocess.run(["git", "-C", REPO, "remote", "add", "upstream", UPSTREAM_OTA_URL], capture_output=True)
+    return "upstream"
+
+
+def can_push_ota(conf):
+    """(ok, why): can this machine push to Alch3myOS/OTA's release branch?"""
+    branch = conf.get("OTA_BRANCH", "17")
+    try:
+        r = subprocess.run(["git", "-C", REPO, "push", "--dry-run", "-q", ota_remote(), "HEAD:%s" % branch],
+                           capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        return False, "GitHub didn't answer"
+    err = r.stderr or ""
+    # refused only because vendor/OTA is behind (someone released meanwhile): the access is
+    # fine, and upload catches up before it pushes
+    if r.returncode != 0 and ("(fetch first)" in err or "(non-fast-forward)" in err):
+        return True, "behind; catches up before pushing"
+    return r.returncode == 0, ((err.strip().splitlines() or [""])[-1])
+
+
+def sync_ota(conf):
+    """(ok, why): vendor/OTA brought up to date with Alch3myOS/OTA's release branch before a
+    release is committed, so its push isn't refused because someone else released meanwhile.
+    Release commits not pushed yet stay on top."""
+    branch = conf.get("OTA_BRANCH", "17")
+    if subprocess.run(["git", "-C", REPO, "diff", "--quiet", "HEAD"]).returncode != 0:
+        return False, ("vendor/OTA has changes that aren't committed: commit or undo them first "
+                       "(git -C vendor/OTA status)")
+    remote = ota_remote()
+    try:
+        r = subprocess.run(["git", "-C", REPO, "fetch", "-q", remote, branch],
+                           capture_output=True, text=True, timeout=180)
+    except subprocess.TimeoutExpired:
+        return False, "couldn't fetch Alch3myOS/OTA: GitHub didn't answer"
+    if r.returncode != 0:
+        return False, "couldn't fetch Alch3myOS/OTA (%s)" % ((r.stderr.strip().splitlines() or ["?"])[-1])
+    r = subprocess.run(["git", "-C", REPO, "rebase", "-q", "FETCH_HEAD"], capture_output=True, text=True)
+    if r.returncode != 0:
+        subprocess.run(["git", "-C", REPO, "rebase", "--abort"], capture_output=True)
+        return False, ("your OTA commits that aren't pushed yet clash with Alch3myOS/OTA's latest: "
+                       "look at git -C vendor/OTA log, then drop or fix them")
+    return True, "up to date with Alch3myOS/OTA (%s)" % branch
+
+
+def push_ota(conf):
+    """(ok, why): pushes vendor/OTA to the release branch; refused because a release landed
+    meanwhile, it catches up once and pushes again."""
+    branch = conf.get("OTA_BRANCH", "17")
+    for attempt in (1, 2):
+        r = subprocess.run(["git", "-C", REPO, "push", "-q", ota_remote(), "HEAD:%s" % branch],
+                           capture_output=True, text=True)
+        if r.returncode == 0:
+            return True, "pushed"
+        why = (r.stdout + r.stderr).strip()
+        if attempt == 1 and ("fetch first" in why or "non-fast-forward" in why or "rejected" in why):
+            ok, msg = sync_ota(conf)
+            if ok:
+                continue
+            return False, msg
+        return False, why
+    return False, "push refused"
+
+
+def gh_status():
+    """(ok, login or why): is the GitHub CLI there and signed in (for pull requests)?"""
+    if not shutil.which("gh"):
+        return False, "the GitHub CLI (gh) isn't installed"
+    r = subprocess.run(["gh", "auth", "status", "--hostname", "github.com"], capture_output=True, text=True)
+    if r.returncode != 0:
+        return False, "gh isn't signed in to GitHub"
+    return True, _get_gh_user() or "signed in"
+
+
+def setup_gh():
+    """Gets the GitHub CLI ready: how to install it, signing in, and letting git push with it."""
+    topic("gitpush")
+    while not shutil.which("gh"):
+        print("   The GitHub CLI (gh) isn't installed. In another terminal:\n"
+              "     sudo apt install gh          (other systems: https://cli.github.com)")
+        if not yes("Installed it?"):
+            return False, "gh isn't installed"
+    if subprocess.run(["gh", "auth", "status", "--hostname", "github.com"], capture_output=True).returncode != 0:
+        print("   Signing in to GitHub: pick HTTPS, then log in with the browser (or paste a token).")
+        subprocess.call(["gh", "auth", "login", "--hostname", "github.com", "--git-protocol", "https"])
+    ok, who = gh_status()
+    if ok:
+        # git pushes over HTTPS (to your fork, or to OTA when you have access) use this login
+        subprocess.run(["gh", "auth", "setup-git", "--hostname", "github.com"], capture_output=True)
+    tick(ok, "GitHub CLI signed in as %s" % who, "the GitHub CLI isn't ready: %s" % who)
+    return ok, who
+
+
+def _pr_text(devices, version):
+    """The pull request's title and body: the PR template, filled in from the release."""
+    subject = _git(REPO, "log", "-1", "--format=%s").strip()
+    buildtype = "OFFICIAL"
+    m = re.search(r"Alch3myOS \S+ (\w+)", subject)
+    if m:
+        buildtype = m.group(1)
+    title = subject if len(devices) == 1 and subject else "Alch3myOS %s for %s" % (version or "?", ", ".join(devices))
+    lines = ["## Device Release",
+             "- **Device codename:** %s" % ", ".join(devices),
+             "- **ROM version:** %s" % (version or "?"),
+             "- **Build type:** %s" % buildtype,
+             "",
+             "## Pre-Merge Checklist",
+             "- [x] `upload`'s checks passed (newer than what phones have, upload login, JSON loads)",
+             "- [ ] Build boots and was tested on device",
+             "- [ ] `builds/<variant>/<device>.json` and `changelogs/<device>.txt` look correct",
+             "",
+             "The pull request check verifies every JSON loads in the Updater and the download and IMGs "
+             "links really download. Telegram posts it when it's merged."]
+    return title, "\n".join(lines) + "\n"
+
+
+def sync_fork_and_push_pr(ota_dir, device=None, version=None, auto_open=None, devices=None):
+    """Releases the committed OTA update: pushed straight to Alch3myOS/OTA when this machine may,
+    else pushed to a branch on your fork and opened as a pull request (gh). auto_open: open it
+    without asking (None: ask when someone is there)."""
     if not _ensure_ota_repo_present(ota_dir):
         return 1
+    conf = load_conf(os.path.join(HERE, "release.conf"))
+    devices = devices or ([device] if device else [])
+    ok, msg = sync_ota(conf)
+    if not ok:
+        print("[FAIL] " + msg)
+        return 1
+    if can_push_ota(conf)[0]:
+        ok, why = push_ota(conf)
+        if ok:
+            print(f"[OK]   Pushed straight to {UPSTREAM_OTA_REPO} ({conf.get('OTA_BRANCH', '17')}).")
+            return 0
+        print("[WARN] " + why)
 
-    r_rem = _run_git(["git", "remote"], cwd=ota_dir)
-    remotes = set((r_rem.stdout or "").split())
-    if "upstream" not in remotes:
-        _run_git(["git", "remote", "add", "upstream", UPSTREAM_OTA_URL], cwd=ota_dir)
-
-    print(f"[INFO] Syncing with upstream {UPSTREAM_OTA_REPO} ({UPSTREAM_OTA_BRANCH})...")
-    _run_git(["git", "fetch", "upstream", UPSTREAM_OTA_BRANCH], cwd=ota_dir)
-    r_rb = _run_git(["git", "rebase", f"upstream/{UPSTREAM_OTA_BRANCH}"], cwd=ota_dir)
-    if r_rb.returncode != 0:
-        _run_git(["git", "rebase", "--abort"], cwd=ota_dir)
-        print("[WARN] Rebase had conflicts; continuing on current branch.")
-
-    r_push = _run_git(["git", "push", "upstream", f"HEAD:{UPSTREAM_OTA_BRANCH}"], cwd=ota_dir)
-    if r_push.returncode == 0:
-        print(f"[OK]   Pushed directly to {UPSTREAM_OTA_REPO} ({UPSTREAM_OTA_BRANCH}).")
-        return 0
-
-    print(f"[INFO] No direct push access to {UPSTREAM_OTA_REPO} — switching to Fork + Pull Request flow.")
-    gh_user = _get_gh_user()
-    branch_name = f"release/{device}-{version}" if (device and version) else (f"release/{device}" if device else "ota-release")
+    gh_ok, gh_user = gh_status()
+    if not gh_ok:
+        print(f"[FAIL] Can't push to {UPSTREAM_OTA_REPO}, and {gh_user}: a pull request needs the GitHub CLI.")
+        print("       Set it up with: upload --setup   (or: sudo apt install gh && gh auth login)")
+        print_pr_walkthrough(branch_name=None, device=device)
+        return 1
+    print(f"[INFO] No push access to {UPSTREAM_OTA_REPO}: the release goes to a pull request from your fork.")
+    branch_name = "release/%s-%s" % ("-".join(devices) or "ota", version or time.strftime("%Y%m%d"))
 
     # Your branch stays as it is: the release commit goes to a branch on your fork.
-    fork_remote = "fork" if "fork" in remotes else "origin"
-    if fork_remote != "fork" and gh_user:
-        subprocess.run(["gh", "repo", "fork", UPSTREAM_OTA_REPO, "--clone=false"], cwd=ota_dir)
+    remotes = set(_git(ota_dir, "remote").split())
+    if "fork" not in remotes:
+        subprocess.run(["gh", "repo", "fork", UPSTREAM_OTA_REPO, "--clone=false"], cwd=ota_dir,
+                       capture_output=True, text=True)
         _run_git(["git", "remote", "add", "fork", "https://github.com/%s/OTA.git" % gh_user], cwd=ota_dir)
-        fork_remote = "fork"
-
-    r_fp = _run_git(["git", "push", "--force", fork_remote, "HEAD:refs/heads/%s" % branch_name], cwd=ota_dir)
-    if r_fp.returncode == 0:
-        print(f"[OK]   Pushed branch '{branch_name}' to your fork ({fork_remote})!")
-        if shutil.which("gh"):
-            ans = input(f"Open the Pull Request on {UPSTREAM_OTA_REPO} automatically right now? [Y/n]: ").strip().lower() if sys.stdin.isatty() else "n"
-            if ans not in ("n", "no"):
-                head_ref = f"{gh_user}:{branch_name}" if gh_user else branch_name
-                r_pr = subprocess.run(["gh", "pr", "create", "--repo", UPSTREAM_OTA_REPO, "--base", UPSTREAM_OTA_BRANCH, "--head", head_ref, "--fill"], cwd=ota_dir)
-                if r_pr.returncode == 0:
-                    print("[OK]   Pull Request created on Alch3myOS/OTA!")
-                    return 0
+    r_fp = _run_git(["git", "push", "--force", "fork", "HEAD:refs/heads/%s" % branch_name], cwd=ota_dir)
+    if r_fp.returncode != 0:
+        print("[FAIL] Couldn't push to your fork: %s" % ((r_fp.stderr.strip().splitlines() or ["?"])[-1]))
         print_pr_walkthrough(fork_user=gh_user, branch_name=branch_name, device=device)
-        return 0
+        return 1
+    print(f"[OK]   Pushed '{branch_name}' to your fork ({gh_user}/OTA).")
 
-    print("[WARN] Could not push to your fork automatically.")
+    if auto_open is None:
+        auto_open = not sys.stdin.isatty() or yes("Open the pull request on %s now?" % UPSTREAM_OTA_REPO)
+    if auto_open:
+        # a re-run updates the pull request that's already open for this branch
+        r = subprocess.run(["gh", "pr", "list", "--repo", UPSTREAM_OTA_REPO, "--head", branch_name,
+                            "--state", "open", "--json", "url", "-q", ".[0].url"], capture_output=True, text=True)
+        if r.returncode == 0 and r.stdout.strip().startswith("http"):
+            print("[OK]   Updated your open pull request: %s" % r.stdout.strip())
+            return 0
+        title, body = _pr_text(devices, version)
+        r = subprocess.run(["gh", "pr", "create", "--repo", UPSTREAM_OTA_REPO, "--base", conf.get("OTA_BRANCH", "17"),
+                            "--head", "%s:%s" % (gh_user, branch_name), "--title", title, "--body", body],
+                           capture_output=True, text=True)
+        if r.returncode == 0:
+            print("[OK]   Pull request opened: %s" % (r.stdout.strip().splitlines() or [""])[-1])
+            print("       It's live once Pyrtle93 or Libra420T merges it; Telegram posts it then.")
+            return 0
+        print("[WARN] gh couldn't open it: %s" % ((r.stderr.strip().splitlines() or ["?"])[-1]))
     print_pr_walkthrough(fork_user=gh_user, branch_name=branch_name, device=device)
-    return 1
+    return 0
 
 
 def main(argv):
@@ -1130,6 +1282,11 @@ def main(argv):
         raise Fail("git doesn't know who you are, so it can't commit the OTA update. Run:\n"
                    "   git config --global user.name \"Your Name\"\n"
                    "   git config --global user.email you@example.com")
+    if (a.commit or a.push) and not a.out:
+        # before the upload, so a release can't stop at the commit after a long upload
+        ok, why = sync_ota(conf)
+        if not ok:
+            raise Fail(why)
     if a.upload and not a.url and hosts.host_of(conf, device) == "rclone" \
             and hosts.can_link(hosts.remote(conf, device)) is False:
         raise Fail("%s can't make public download links: pass --url, or pick another remote (`upload --setup`)"
@@ -1258,9 +1415,6 @@ def main(argv):
         steps = [(["git", "-C", REPO, "add"] + rel, None),
                  (["git", "-C", REPO, "commit", "-q", "-m", "%s: Alch3myOS %s %s (%s)" % (
                      device, version, entry["buildtype"], datetime.date.today().isoformat())], "Committed")]
-        if a.push:
-            steps.append((["git", "-C", REPO, "push", "-q", "origin", "HEAD:%s" % branch],
-                          "Pushed to GitHub (OTA, branch %s)" % branch))
         for cmd, done in steps:
             if done == "Committed" and subprocess.run(["git", "-C", REPO, "diff", "--cached", "--quiet"]).returncode == 0:
                 print(" %s✔ Nothing new to commit: the OTA repo already has this%s" % (C["g"], C["0"]))
@@ -1272,6 +1426,13 @@ def main(argv):
                            % " ".join(cmd[3:5]))
             if done:
                 print(" %s✔ %s%s" % (C["g"], done, C["0"]))
+        if a.push:
+            ok, why = push_ota(conf)
+            if not ok:
+                print(why)
+                raise Fail("the push failed; it's committed in vendor/OTA. Run upload --pr: it pushes "
+                           "when it can, or opens a pull request from your fork")
+            print(" %s✔ Pushed to GitHub (OTA, branch %s)%s" % (C["g"], branch, C["0"]))
     url = "https://raw.githubusercontent.com/Alch3myOS/OTA/refs/heads/%s/builds/%s/%s.json" % (
         branch, a.variant, device)
     if a.post and github_posts(conf):
@@ -1384,16 +1545,17 @@ GUIDES = {
   The Updater shows them under the source changes; the website's Device changelog shows them.
   Enter  use them      r  remake from recent commits      e  edit      n  none""",
     "push": """Pushing sends the OTA update to GitHub (Alch3myOS/OTA): phones see it in the Updater within
-  minutes, and the website's Downloads and changelogs update. Say no to only commit it here
-  (push later: git -C vendor/OTA push origin HEAD:17).""",
-    "gitpush": """Pushing to the OTA repo needs access, once:
-  1. Ask the project lead for write access to github.com/Alch3myOS/OTA.
-  2. Log in to GitHub on this machine, either way:
-       gh auth login        (GitHub's command line tool: sudo apt install gh)
-       or add ~/.ssh/id_ed25519.pub at github.com > Settings > SSH keys, then
-       git -C vendor/OTA remote set-url origin git@github.com:Alch3myOS/OTA.git
-  Until then, upload commits the release in vendor/OTA; push it when you can, or open a pull
-  request from your fork:  upload --pr   (needs gh: sudo apt install gh, then gh auth login)""",
+  minutes, and the website's Downloads and changelogs update. No push access? It goes to a
+  pull request from your fork instead, live once a lead merges it. Say no to only commit it
+  here (later: upload --pr).""",
+    "gitpush": """Releases reach GitHub one of two ways:
+  Push access (the project leads): upload pushes to Alch3myOS/OTA itself.
+  Everyone else: upload opens a pull request from your fork, and it's live once a lead merges it.
+  Both need the GitHub CLI signed in, once:
+    sudo apt install gh            (other systems: https://cli.github.com)
+    gh auth login                  (GitHub.com, HTTPS, log in with the browser)
+    gh auth setup-git              (lets git push with that login)
+  upload --setup does all of it for you. Already committed? upload --pr sends it.""",
     "git": """git needs your name and email to commit the release (once per machine):
   git config --global user.name "Your Name"
   git config --global user.email you@example.com""",
@@ -1818,14 +1980,18 @@ def setup():
             subprocess.run(["git", "config", "--global", "user.name", name])
             subprocess.run(["git", "config", "--global", "user.email", email])
     tick(bool(name and email), "commits as %s <%s>" % (name, email), "git needs a name and email")
-    try:
-        r = subprocess.run(["git", "-C", REPO, "push", "--dry-run", "-q", "origin", "HEAD:%s" % branch],
-                           capture_output=True, text=True, timeout=60)
-        can_push = r.returncode == 0
-    except subprocess.TimeoutExpired:
-        can_push = False
-    if not tick(can_push, "can push to GitHub (OTA, branch %s)" % branch, "can't push to GitHub yet"):
-        guide("gitpush")
+    can_push, _ = can_push_ota(conf)
+    if not tick(can_push, "can push to GitHub (OTA, branch %s)" % branch,
+                "can't push to Alch3myOS/OTA: your releases go to pull requests from your fork"):
+        gh_ok, who = gh_status()
+        if gh_ok:
+            subprocess.run(["gh", "auth", "setup-git", "--hostname", "github.com"], capture_output=True)
+            if not can_push_ota(conf)[0]:
+                tick(True, "pull requests from your fork, as %s (GitHub CLI)" % who)
+        elif yes("Set up the GitHub CLI (gh) for that now?"):
+            setup_gh()
+        if can_push_ota(conf)[0]:
+            tick(True, "can push to GitHub (OTA, branch %s) now" % branch)
 
     print("\n %s2. Your phones%s" % (C["b"], C["0"]))
     topic("phones")
@@ -1846,7 +2012,13 @@ def setup():
             setup_host(conf, d, devs)
 
     print("\n %s4. Telegram%s" % (C["b"], C["0"]))
-    tg_ok = yes("Post your releases to Telegram?") and setup_telegram(conf, devs)
+    if github_posts(conf):
+        print("   %sGitHub posts every release to the project's channel when it lands, so you need no "
+              "bot token.\n   A bot of your own is only for trying the post in a test group (upload test).%s"
+              % (C["d"], C["0"]))
+        tg_ok = yes("Set up a bot for test posts?", False) and setup_telegram(conf, devs)
+    else:
+        tg_ok = yes("Post your releases to Telegram?") and setup_telegram(conf, devs)
 
     conf = load_conf(os.path.join(HERE, "release.conf"))
     print("\n %sAll set%s" % (C["b"] + C["g"], C["0"]))
@@ -1855,7 +2027,9 @@ def setup():
         print("   %-10s %s  %s%s%s" % (d, hosts.NAMES[h].split(" (")[0], C["d"],
                                        hosts.describe(conf, d, "{version}", hosts.where(conf, d, "{version}")), C["0"]))
     tconf = tgpost.settings()
-    print("   %-10s %s" % ("Telegram", ", ".join(tgpost.targets_for(tconf, devs[0])) if tg_ok else "off"))
+    print("   %-10s %s" % ("Telegram", "GitHub posts releases" + (" (your test bot is set up)" if tg_ok else "")
+                             if github_posts(conf) else
+                             ", ".join(tgpost.targets_for(tconf, devs[0])) if tg_ok else "off"))
     print("\n Next: build, then run %supload%s. Change any of this: %supload --setup%s" % (C["b"], C["0"], C["b"], C["0"]))
     return 0
 
@@ -2119,7 +2293,7 @@ def menu(argv):
         subprocess.run(["git", "config", "--global", "user.email", email])
         tick(True, "commits as %s <%s>" % (name, email))
     post_tg = False
-    offer_pr = False
+    offer_pr = pr_mode = False
     if push and github_posts(conf):
         print("   %sTelegram: GitHub posts it when the push lands.%s" % (C["d"], C["0"]))
     elif push:
@@ -2169,15 +2343,22 @@ def menu(argv):
                 ph[d]["folder"] = hosts.where(conf, d, ph[d]["version"], tpls.get(d))
                 seen.pop(key, None)
     if push:
-        r = subprocess.run(["git", "-C", REPO, "push", "--dry-run", "-q", "origin", "HEAD:%s" % conf.get("OTA_BRANCH", "17")],
-                           capture_output=True, text=True, timeout=60)
-        if not check(r.returncode == 0, "Can push to GitHub (OTA, branch %s)" % conf.get("OTA_BRANCH", "17"),
-                     "Can't push to GitHub: %s" % ((r.stderr.strip().splitlines() or ["?"])[-1]), "push"):
-            guide("gitpush")
-            if yes("Carry on, and only commit it here for now (a pull request or push later)?"):
-                push, post_tg = False, False
-                failed.discard("push")
-                offer_pr = True
+        can_push, why = can_push_ota(conf)
+        if not check(can_push, "Can push to GitHub (OTA, branch %s)" % conf.get("OTA_BRANCH", "17"),
+                     "Can't push to Alch3myOS/OTA (%s)" % (why or "no access"), "push"):
+            gh_ok, who = gh_status()
+            if not gh_ok and yes("Set up the GitHub CLI now, so the release goes to a pull request from your fork?"):
+                gh_ok, who = setup_gh()
+            if gh_ok:
+                check(True, "The release goes to a pull request from your fork (%s); it's live once a lead "
+                      "merges it" % who, "", "push")
+                push, post_tg, pr_mode = False, False, True
+            else:
+                guide("gitpush")
+                if yes("Carry on, and only commit it here for now (a pull request or push later)?"):
+                    push, post_tg = False, False
+                    failed.discard("push")
+                    offer_pr = True
     if post_tg:
         tconf = tgpost.settings()
         if not tgpost.banner_for(tconf, devices[0]):
@@ -2212,6 +2393,7 @@ def menu(argv):
         new_src = src_file and (not shared or [l for l in bullets(read(src_file)) if l.strip()] != shared[1])
         print("           %s%sthen %s" % ("changelogs/source.txt\n           " if new_src else "", "",
                                           "push to %s" % conf.get("OTA_BRANCH", "17") if push
+                                          else "a pull request from your fork" if pr_mode
                                           else "commit only" if not dry else "nothing written"))
     if post_tg:
         print("   post    to Telegram (%s)" % ", ".join(tgpost.targets_for(tgpost.settings(), devices[0])))
@@ -2291,13 +2473,18 @@ def menu(argv):
 
     branch = conf.get("OTA_BRANCH", "17")
     if push:
-        r = subprocess.run(["git", "-C", REPO, "push", "-q", "origin", "HEAD:%s" % branch], capture_output=True, text=True)
-        if r.returncode != 0:
-            print((r.stdout + r.stderr).strip())
-            raise Fail("git push failed: everything is committed in vendor/OTA, push it when that's fixed:\n"
-                       "   git -C vendor/OTA push origin HEAD:%s\n"
-                       " or open a pull request from your fork:  upload --pr" % branch)
+        ok, why = push_ota(conf)
+        if not ok:
+            print(why)
+            raise Fail("the push failed; everything is committed in vendor/OTA. Run upload --pr when "
+                       "that's fixed: it pushes when it can, or opens a pull request from your fork")
         print(" %s✔ Pushed to GitHub (OTA, branch %s)%s" % (C["g"], branch, C["0"]))
+    elif pr_mode:
+        print()
+        rc = sync_fork_and_push_pr(REPO, devices[0], ph[devices[0]]["version"], auto_open=True, devices=devices)
+        if rc != 0:
+            raise Fail("the release is committed in vendor/OTA, but the pull request didn't go up: "
+                       "fix the line above, then run upload --pr")
     src_l = [l for l in bullets(read(src_file)) if l.strip()] if src_file else []
     post = announcement(conf, done, src_l)
     post_path = os.path.join(ph[devices[0]]["out"], ("release" if many else devices[0]) + "-announcement.txt")
@@ -2312,6 +2499,9 @@ def menu(argv):
     if push:
         print("\n %s⚗  Released!%s %s see it in Settings > System > Updater within a few minutes."
               % (C["b"] + C["m"], C["0"], "Phones on " + ", ".join(devices)))
+    elif pr_mode:
+        print("\n %s⚗  Sent for review.%s Phones see it once the pull request is merged%s."
+              % (C["b"] + C["m"], C["0"], "; Telegram posts it then" if github_posts(conf) else ""))
     else:
         print("\n Committed in vendor/OTA. Push it when you're ready: git -C vendor/OTA push origin HEAD:%s" % branch)
         if offer_pr and yes("Open a pull request on Alch3myOS/OTA from your fork now?"):
@@ -2356,9 +2546,15 @@ def auto(device=None):
     name, email = _git(REPO, "config", "user.name").strip(), _git(REPO, "config", "user.email").strip()
     check(bool(name and email), "commits as %s <%s>" % (name, email), "git doesn't know your name and email", "git")
     branch = conf.get("OTA_BRANCH", "17")
-    r = subprocess.run(["git", "-C", REPO, "push", "--dry-run", "-q", "origin", "HEAD:%s" % branch],
-                       capture_output=True, text=True, timeout=60)
-    check(r.returncode == 0, "can push to GitHub (OTA, branch %s)" % branch, "can't push to GitHub", "gitpush")
+    pr_mode = False
+    if can_push_ota(conf)[0]:
+        tick(True, "can push to GitHub (OTA, branch %s)" % branch)
+    else:
+        gh_ok, who = gh_status()
+        check(gh_ok, "no push access to Alch3myOS/OTA: the release goes to a pull request from your fork (%s)" % who,
+              "no push access to Alch3myOS/OTA, and %s for a pull request (upload --setup sets it up)" % who,
+              "gitpush")
+        pr_mode = gh_ok
     seen = {}
     for d in targets:
         host = hosts.host_of(conf, d)
@@ -2381,6 +2577,9 @@ def auto(device=None):
     if github_posts(conf):
         tick(True, "Telegram: GitHub posts it when the push lands")
         post = False
+    elif pr_mode:
+        tick(True, "Telegram: nothing now; it's posted once the pull request is merged and pushed")
+        post = False
     else:
         post = bool(tconf.get("TG_TOKEN") and tgpost.targets_for(tconf, targets[0]))
         tick(True, "Telegram: posts to %s" % ", ".join(tgpost.targets_for(tconf, targets[0])) if post
@@ -2392,10 +2591,12 @@ def auto(device=None):
         raise Fail("nothing was uploaded or changed. Fix the above, then upload --yes again")
 
     # the release, phone by phone, the way the menu's defaults do it
+    versions = []
     for d in targets:
         rom, out_dir = newest[d], os.path.dirname(newest[d])
         m = NAME_RE.match(os.path.basename(rom))
         version = m.group("version") if m else conf.get("VERSION", "")
+        versions.append(version)
         print("\n %s━━ %s (%s) ━━%s" % (C["b"], device_facts(d)["model"], d, C["0"]))
         boot_zip = None
         if payload_boot_images(rom):
@@ -2421,11 +2622,16 @@ def auto(device=None):
                 f.write("\n".join(lines).strip() + "\n" if lines else "")
             notes += (["--%s-notes" % part, p_] if lines else [])
         args = [rom, "--device", d, "--variant", build_variant(out_dir), "--upload", "--instructions", instr,
-                "--commit", "--push", "--imgs-mode", resolve_imgs_upload_choice(None, conf, d)] + \
+                "--commit", "--imgs-mode", resolve_imgs_upload_choice(None, conf, d)] + \
+            (["--quiet-end"] if pr_mode else ["--push"]) + \
             (["--boot-zip", boot_zip] if boot_zip else []) + \
             (notes or ["--changelog-text", ""]) + (["--post"] if post else []) + \
             (["--sf-user", conf["SF_USER"]] if conf.get("SF_USER") else [])
         main(args)
+    if pr_mode:
+        print()
+        return sync_fork_and_push_pr(REPO, targets[0], versions[-1] if versions else None,
+                                     auto_open=True, devices=targets)
     return 0
 
 

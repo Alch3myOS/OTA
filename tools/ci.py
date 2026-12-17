@@ -11,11 +11,15 @@
 #   python3 tools/ci.py [BEFORE_SHA]     what the workflow runs on a push
 #   python3 tools/ci.py --post DEVICE    post that phone's latest release (again)
 #   python3 tools/ci.py --test DEVICE    send it to TELEGRAM_TEST_CHAT_ID only
+#   python3 tools/ci.py --pr BASE_SHA    check a pull request (.github/workflows/pr-check.yml): every
+#                                        JSON loads, each new build is newer and its links download.
+#                                        Posts nothing; needs no secrets (safe for forks).
 #
 # The bot token and chats come from the repo's secrets (Settings > Secrets and variables > Actions):
 #   TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, and optionally TELEGRAM_TEST_CHAT_ID, TELEGRAM_ALERT_CHAT_ID.
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -118,7 +122,57 @@ def alert(conf, lines):
                                                      "link_preview_options": {"is_disabled": True}})
 
 
+RELEASE_PATHS = ("builds/", "changelogs/", "instructions/")
+
+
+def pr_check(base):
+    """A maintainer's release pull request, checked before a lead merges it. 0 = good."""
+    sys.path.insert(0, HERE)
+    import publish
+    problems = []
+    say("── Every Updater JSON loads")
+    if publish.check_all() != 0:
+        problems.append("a builds/*.json file wouldn't load in the Updater (see above)")
+    changed = (git("diff", "--name-only", base, "HEAD") or "").split()
+    say("── Files in this pull request: %s" % (", ".join(changed) or "none"))
+    outside = [f for f in changed if not f.startswith(RELEASE_PATHS)]
+    if outside:
+        # a release only touches builds/, changelogs/ and instructions/
+        say("::warning::This pull request also changes %s: a release only touches builds/, changelogs/ "
+            "and instructions/. Review those by hand." % ", ".join(outside))
+    for path in changed:
+        m = re.match(r"builds/(gapps|vanilla)/([a-z0-9_]+)\.json$", path)
+        if not m or not os.path.isfile(os.path.join(REPO, path)):
+            continue
+        device = m.group(2)
+        with open(os.path.join(REPO, path), encoding="utf-8") as fh:
+            now = newest(fh.read())
+        was = newest(git("show", "%s:%s" % (base, path)) or "")
+        if not now:
+            continue
+        if now.get("device") and now["device"] != device:
+            problems.append("%s says it's for %s" % (path, now["device"]))
+        if was and now.get("filename") != was.get("filename") \
+                and int(now.get("timestamp") or 0) <= int(was.get("timestamp") or 0):
+            problems.append("%s: %s isn't newer than %s, so the Updater won't offer it"
+                            % (device, now.get("filename"), was.get("filename")))
+    releases = new_releases(base)
+    say("── New releases: %s" % (", ".join(d for d, _, _ in releases) or "none"))
+    for device, _, entry in releases:
+        problems += check_links(device, entry)
+    if problems:
+        for p in problems:
+            say("::error::%s" % p)
+        return 1
+    say("✔ Ready to merge: Telegram posts it once it's merged")
+    return 0
+
+
 def main(argv):
+    if argv[:1] == ["--pr"]:
+        if len(argv) < 2:
+            sys.exit("usage: ci.py --pr BASE_SHA")
+        return pr_check(argv[1])
     conf = tg.settings()
     os.makedirs(STATE_DIR, exist_ok=True)       # the workflow caches it: pins and edits need the last post
     if argv[:1] in (["--post"], ["--test"]):
