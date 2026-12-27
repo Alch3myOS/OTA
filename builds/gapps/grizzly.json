@@ -1,3 +1,20 @@
 {
-  "response": []
+  "response": [
+    {
+      "device": "grizzly",
+      "maintainer": "Pyrtle93",
+      "version": "1.1",
+      "buildtype": "OFFICIAL",
+      "filename": "Alch3myOS-1.1-grizzly-OFFICIAL-20261227-1331.zip",
+      "size": 4291526202,
+      "timestamp": 1798395961,
+      "download": "https://sourceforge.net/projects/alch3myos/files/grizzly/Alch3myOS-1.1-grizzly-OFFICIAL-20261227-1331.zip/download",
+      "recovery": "https://sourceforge.net/projects/alch3myos/files/grizzly/",
+      "telegram": "https://t.me/Alch3myDiscussion",
+      "forum": "",
+      "paypal": "",
+      "md5": "824162f147d0b0a5c5965ae318bb91dd",
+      "sha256": "1a51ada28942fada8e8cf0e7c6ec3e07ca132e7ea4626ddb0794900152482c3b"
+    }
+  ]
 }
