@@ -11,6 +11,7 @@
 #   RCLONE_REMOTE=gdrive:             RCLONE_PATH=Alch3myOS/{device}/{version}
 #   SERVER_DEST=you@host:/srv/files/{device}/{version}
 #   SERVER_URL=https://files.example.com/{device}/{version}
+# IMGS_FOLDER in tools/release.conf: the folder inside it that separate .img files go in.
 import json
 import os
 import re
@@ -52,6 +53,18 @@ def where(conf, device, version, override=None):
     if h == "server":
         return fill(override or conf_for(conf, "SERVER_DEST", device), device, version).rstrip("/")
     return ""
+
+
+def under(folder, sub):
+    return "%s/%s" % (folder.rstrip("/"), sub) if sub else folder
+
+
+def imgs_folder(conf, device, version, override=None):
+    """The folder the separate .img files get inside the phone's (IMGS_FOLDER). "" = next to the ROM."""
+    if host_of(conf, device) == "manual":
+        return ""
+    name = fill(conf_for(conf, "IMGS_FOLDER", device) if override is None else override, device, version)
+    return re.sub(r"[^\w.+-]+", "-", name.strip().strip("/")).strip("-.")
 
 
 def template_key(conf, device):
@@ -111,7 +124,7 @@ def check(conf, device):
         ok, why = sfupload.check_login(user)
         if ok:
             return True, "SourceForge login works (%s)" % sfupload.login(user)
-        return False, "SourceForge login failed for %s: %s. %s" % (sfupload.login(user), why, sf_hint(why))
+        return False, "SourceForge login failed for %s: %s. %s" % (sfupload.login(user), why.rstrip("."), sf_hint(why))
     if h == "rclone":
         if not shutil.which("rclone"):
             return False, "rclone isn't installed: https://rclone.org/install/ (or: sudo apt install rclone)"
@@ -180,6 +193,45 @@ def upload(conf, device, folder, files):
                 print("   %s  (%s)" % (f, sfupload.human(os.path.getsize(f))))
     except sfupload.UploadError as e:
         raise HostError(str(e))
+
+
+TESTING, PULLED = "testing", "pulled-back"
+
+
+def move(conf, device, src, dst, names):
+    """Moves files on this phone's host from one folder to another, without sending them again.
+    Raises HostError when it can't."""
+    h = host_of(conf, device)
+    try:
+        if h == "sourceforge":
+            user = conf_for(conf, "SF_USER", device)
+            if not user or not conf.get("SF_PROJECT"):
+                raise HostError("no SourceForge login (`upload --setup`)")
+            sfupload.move(user, conf["SF_PROJECT"], src.strip("/"), dst.strip("/"), names)
+        elif h == "server":
+            host, a = src.split(":", 1)
+            b = dst.split(":", 1)[1]
+            cmd = "set -e; mkdir -p %s; " % shquote(b) + "".join(
+                "if [ -e %s ]; then mv -f %s %s; else [ -e %s ]; fi; " % (
+                    shquote(a + "/" + n), shquote(a + "/" + n), shquote(b + "/" + n), shquote(b + "/" + n)) for n in names)
+            p = subprocess.run(SSH + [host, cmd + "rmdir %s 2>/dev/null || true" % shquote(a)],
+                               capture_output=True, text=True, timeout=120)
+            if p.returncode != 0:
+                raise HostError("couldn't move them on %s: %s" % (host, (p.stderr.strip().splitlines() or ["?"])[-1]))
+        elif h == "rclone":
+            r = remote(conf, device)
+            there = subprocess.run(["rclone", "lsf", r + dst, "--files-only"], capture_output=True, text=True,
+                                   timeout=120).stdout.splitlines()
+            for n in names:
+                p = subprocess.run(["rclone", "moveto", "%s%s/%s" % (r, src, n), "%s%s/%s" % (r, dst, n)],
+                                   capture_output=True, text=True, timeout=600)
+                if p.returncode != 0 and n not in there:
+                    raise HostError("couldn't move %s on %s: %s" % (n, r, (p.stderr.strip().splitlines() or ["?"])[-1]))
+            subprocess.run(["rclone", "rmdir", r + src], capture_output=True, text=True, timeout=60)
+    except sfupload.UploadError as e:
+        raise HostError(str(e))
+    except subprocess.TimeoutExpired:
+        raise HostError("%s didn't answer" % NAMES[h].split(" (")[0])
 
 
 def shquote(s):
@@ -264,14 +316,14 @@ def link(conf, device, version, folder, filename, planned=False):
     raise HostError("%s is uploaded by hand: pass its link with --url (or --boot-url)" % filename)
 
 
-def folder_link(conf, device, version, folder):
-    """A web page listing the folder's files, where the host has one (else "")."""
+def folder_link(conf, device, version, folder, sub=""):
+    """A web page listing the folder's files (or its folder sub's), where the host has one (else "")."""
     h = host_of(conf, device)
     if h == "sourceforge" and conf.get("SF_PROJECT"):
-        return "https://sourceforge.net/projects/%s/files/%s/" % (conf["SF_PROJECT"], folder.strip("/"))
+        return "https://sourceforge.net/projects/%s/files/%s/" % (conf["SF_PROJECT"], under(folder.strip("/"), sub))
     if h == "server":
         base = server_url(conf, device, version).rstrip("/")
-        return base + "/" if base else ""
+        return under(base, sub) + "/" if base else ""
     return ""
 
 

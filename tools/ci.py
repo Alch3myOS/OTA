@@ -7,6 +7,8 @@
 #      a new SourceForge file takes a while to reach the mirrors)
 #   3. that release is posted to Telegram, when tools/release.conf says TG_POST_FROM=github. One
 #      whose links failed, or that Telegram refused, is tried again on the next push.
+#   4. a release that was pulled back (`upload undo`) isn't a new one: its Telegram post is marked
+#      instead, and marked back when it's put back
 #   Anything wrong: a message to the maintainers' chat (TELEGRAM_ALERT_CHAT_ID) and a failed run,
 #   which GitHub emails to whoever pushed.
 #
@@ -55,12 +57,16 @@ def newest(text):
         return None
 
 
-def new_releases(before):
-    """[(device, variant, entry)] for every phone whose newest build changed in this push."""
+def comparable(before):
     known = before and set(before) != {"0"}
     if known and git("cat-file", "-e", before + "^{commit}") is None:
         git("fetch", "-q", "origin", before)  # squashed away: GitHub still has it
-    if not known or git("cat-file", "-e", before + "^{commit}") is None:
+    return bool(known) and git("cat-file", "-e", before + "^{commit}") is not None
+
+
+def changed_builds(before):
+    """[(device, variant, now, was)] for every phone whose newest build changed in this push."""
+    if not comparable(before):
         say("::warning::No earlier commit to compare with, so new builds in this push can't be told from "
             "old ones and aren't posted. Post one with Run workflow.")
         return []
@@ -73,9 +79,41 @@ def new_releases(before):
             with open(os.path.join(d, f), encoding="utf-8") as fh:
                 now = newest(fh.read())
             was = newest(git("show", "%s:builds/%s/%s" % (before, variant, f)) or "")
-            if now and (not was or (now.get("filename"), now.get("download")) != (was.get("filename"), was.get("download"))):
-                out.append((f[:-5], variant, now))
+            if (now or {}).get("filename") != (was or {}).get("filename") or \
+                    now and was and now.get("download") != was.get("download"):
+                out.append((f[:-5], variant, now, was))
     return out
+
+
+def older(now, was):
+    """Did the phone go back from build was to an older one (now), or to none?"""
+    return bool(was) and (not now or now.get("filename") != was.get("filename")
+                          and int(now.get("timestamp") or 0) < int(was.get("timestamp") or 0))
+
+
+def new_releases(before):
+    """[(device, variant, entry)] for every phone with a new build in this push."""
+    return [(d, v, now) for d, v, now, was in changed_builds(before) if now and not older(now, was)]
+
+
+def pulled_releases(before):
+    """[(device, now or None, was)] for every phone whose build was pulled back in this push."""
+    return [(d, now, was) for d, _, now, was in changed_builds(before) if older(now, was)]
+
+
+def mark_pulled(conf, pulled):
+    """Marks the Telegram posts of pulled back releases. Returns [problems]."""
+    problems, sent = [], [e[0] for e in memory()["posted"].values()]
+    for device, now, was in pulled:
+        reason = tg.release_notes(device).get("Reason", "")
+        ok, why = tg.pull_back(device, was.get("filename"), (now or {}).get("version"), reason, conf, STATE_DIR)
+        say("%s%s: %s was pulled back%s" % ("✔ " if ok else "::warning::", device, was.get("version"),
+                                           ", and its Telegram post says so" if ok else
+                                           ", but %s: if there is one, edit it by hand" % why))
+        if not ok and was.get("filename") in sent:
+            problems.append("%s: %s was pulled back, but its Telegram post couldn't be marked (%s). Edit it by hand."
+                            % (device, was.get("version"), why))
+    return problems
 
 
 MEMORY = os.path.join(STATE_DIR, "releases.json")
@@ -183,13 +221,14 @@ def alert(conf, lines):
 
 
 RELEASE_PATHS = ("builds/", "changelogs/", "instructions/")
+SOURCE_TXT = "changelogs/source.txt"
 
 
 def pr_check(base):
     """A maintainer's release pull request, checked before a lead merges it. 0 = good."""
     sys.path.insert(0, HERE)
     import publish
-    problems = []
+    problems, back = [], []
     say("── Every Updater JSON loads")
     if publish.check_all() != 0:
         problems.append("a builds/*.json file wouldn't load in the Updater (see above)")
@@ -199,6 +238,8 @@ def pr_check(base):
     if outside:
         say("::warning::This pull request also changes %s: a release only touches builds/, changelogs/ "
             "and instructions/. Review those by hand." % ", ".join(outside))
+    if SOURCE_TXT in changed:
+        say("::warning::This pull request changes %s, which only the project leads write." % SOURCE_TXT)
     for path in changed:
         m = re.match(r"builds/(gapps|vanilla)/([a-z0-9_]+)\.json$", path)
         if not m or not os.path.isfile(os.path.join(REPO, path)):
@@ -207,11 +248,15 @@ def pr_check(base):
         with open(os.path.join(REPO, path), encoding="utf-8") as fh:
             now = newest(fh.read())
         was = newest(git("show", "%s:%s" % (base, path)) or "")
+        pulled = older(now, was) and bool(tg.release_notes(device).get("Pulled back"))
+        if pulled:
+            back.append(device)
+            say("✔ %s: pulls %s back%s" % (device, was.get("version"), " to " + now.get("version") if now else ""))
         if not now:
             continue
         if now.get("device") and now["device"] != device:
             problems.append("%s says it's for %s" % (path, now["device"]))
-        if was and now.get("filename") != was.get("filename") \
+        if not pulled and was and now.get("filename") != was.get("filename") \
                 and int(now.get("timestamp") or 0) <= int(was.get("timestamp") or 0):
             problems.append("%s: %s isn't newer than %s, so the Updater won't offer it"
                             % (device, now.get("filename"), was.get("filename")))
@@ -223,7 +268,8 @@ def pr_check(base):
         for p in problems:
             say("::error::%s" % p)
         return 1
-    say("✔ Ready to merge: Telegram posts it once it's merged")
+    say("✔ Ready to merge%s" % (": Telegram posts it once it's merged" if releases else
+                                ": its Telegram post says so once it's merged" if back else ""))
     return 0
 
 
@@ -263,14 +309,27 @@ def main(argv):
         problems.append("a builds/*.json file wouldn't load in the Updater (see the run's log)")
 
     posting = (conf.get("TG_POST_FROM") or "local").lower() == "github"
-    releases = new_releases(argv[0] if argv else os.environ.get("BEFORE_SHA", ""))
+    before = argv[0] if argv else os.environ.get("BEFORE_SHA", "")
+    releases = new_releases(before)
     say("── New releases in this push: %s" % (", ".join(d for d, _, _ in releases) or "none"))
+    pulled = pulled_releases(before) if comparable(before) else []
+    if pulled:
+        say("── Pulled back in this push: %s" % ", ".join("%s %s" % (d, was.get("version")) for d, _, was in pulled))
+        if posting:
+            problems += mark_pulled(conf, pulled)
     again = missed_releases(releases) if posting else []
     if again:
         say("── Not posted yet from an earlier push: %s" % ", ".join(d for d, _, _ in again))
     releases += again
     if posting:
         done = [d for d, _, _ in releases]
+        for device, _, entry in releases:
+            ok, why = tg.put_back(device, entry.get("filename"), conf, STATE_DIR)
+            if ok:
+                say("✔ %s: %s is back, and its Telegram post is as it was" % (device, entry.get("version")))
+            elif why:
+                problems.append("%s: %s is back, but its Telegram post still says pulled back (%s)"
+                                % (device, entry.get("version"), why))
         releases = not_posted(releases)
         done = [d for d in done if d not in [r[0] for r in releases]]
         if done:
@@ -309,7 +368,7 @@ def main(argv):
     if problems:
         alert(conf, problems)
         return 1
-    if posting and not releases and not done:
+    if posting and not releases and not done and not pulled:
         say("· No new build in this push, so there's nothing to post on Telegram. To post a phone's latest "
             "release: Actions > Release check and post > Run workflow, its codename, and \"post\".")
     say("✔ All good")

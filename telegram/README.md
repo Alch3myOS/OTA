@@ -50,6 +50,13 @@ Configure button rows separated by `|` in `TG_BUTTONS` (or per-device `TG_BUTTON
 
 ---
 
+## Posts That Aren't a Release
+
+- **For testers** (`upload --testers`): the same post with direct links, "Test build, not public yet" on top and a poll under it. It only goes to your tester group. Without a bot, `upload` writes a message for you to send instead.
+- **Pulled back** (`upload undo`): the release's post gets a "Pulled back" note with the reason, and loses its download buttons. It's restored when the release is put back.
+
+---
+
 ## Maintainer Walkthrough
 
 1. **Create a Bot & Channel Admin (once):**

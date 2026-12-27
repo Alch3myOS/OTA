@@ -10,8 +10,9 @@
 #     tools/release.conf              the buttons and the rest (TG_BUTTONS, TG_CHANGES_MAX, ...)
 #   Who posts where is yours alone, in ~/.config/alch3my/release.conf (never committed):
 #     TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, TELEGRAM_TEST_CHAT_ID   (`upload --setup` asks)
+#     TELEGRAM_TESTERS_CHAT_ID   the group that tries a build before it's public (`upload --testers` asks)
 #
-#   `upload` posts after a release (it asks). Any time:
+#   GitHub posts a release when it lands, or `upload` does with TG_POST_FROM=local. Any time:
 #     upload check [device]    the post for the phone's latest release; sends nothing
 #     upload test  [device]    send it to your test chat only
 #   (the same as python3 vendor/OTA/tools/telegram.py check|test <device>)
@@ -38,20 +39,27 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+import changelog  # noqa: E402
+
 LOCAL_CONF = os.path.expanduser("~/.config/alch3my/release.conf")
 STATE_DIR = os.path.expanduser("~/.config/alch3my/telegram")
 CAPTION_MAX, TEXT_MAX = 1024, 4096
+# What a phone's changelog says for a release without changes of its own.
+NOTHING_OWN = "• Nothing just for this phone this time. The source changelog has what's new for every phone."
 DEFAULT_BUTTONS = "download boot | changelog flash | support"
 LABELS = {"download": "⬇️ Download", "file": "📦 ROM zip", "boot": "🧩 Boot Images", "source": "📜 Source changelog",
           "changelog": "📝 Changelog", "flash": "📖 How to Flash",
           "support": "💬 Support Group", "donate": "💸 Donate"}
 ALIASES = {"TG_TOKEN": "TELEGRAM_BOT_TOKEN", "TG_CHAT_ID": "TELEGRAM_CHAT_ID",
-           "TG_TEST_CHAT_ID": "TELEGRAM_TEST_CHAT_ID", "TG_THREAD_ID": "TELEGRAM_THREAD_ID"}
+           "TG_TEST_CHAT_ID": "TELEGRAM_TEST_CHAT_ID", "TG_THREAD_ID": "TELEGRAM_THREAD_ID",
+           "TG_TESTERS_CHAT_ID": "TELEGRAM_TESTERS_CHAT_ID"}
 JOKES = [
     "Why do programmers prefer dark mode? Because light attracts bugs.",
     "Status: 0 errors, 0 warnings... and 2000 bugs.",
@@ -253,10 +261,10 @@ def banner_for(conf, device, local_dir=None, version=""):
     return first_of(names)
 
 
-def tidy(s):
-    """A changelog line as a sentence: no bullet, no 'grizzly: init:' style prefixes."""
+def tidy(s, prefixes=False):
+    """A changelog line as a sentence: no bullet, no 'grizzly: init:' style prefixes (unless they stay)."""
     s = re.sub(r"^\s*(?:[-•*]|--)\s*", "", s).strip()
-    for _ in range(3):
+    for _ in range(0 if prefixes else 3):
         s2 = re.sub(r"^[\w.+/-]{1,24}: ", "", s)
         if s2 == s:
             break
@@ -272,7 +280,7 @@ def whats_new(state, cap, esc):
     """{source_changes}, {device_changes}, {changes}, {whatsnew}."""
     ch = state.get("changes")
     if isinstance(ch, dict):
-        parts = {k: [tidy(l) for l in ch.get(k) or [] if l.strip() and not l.strip().endswith(":")]
+        parts = {k: [tidy(l, k == "source") for l in ch.get(k) or [] if l.strip() and not l.strip().endswith(":")]
                  for k in ("source", "device")}
         parts["device"] = [l for l in parts["device"] if l not in parts["source"]]
         total = sum(len(v) for v in parts.values())
@@ -590,6 +598,39 @@ def release(state, conf, state_dir=None, local_dir=None):
     return 0 if failed == 0 else (1 if failed == len(targets) else 2)
 
 
+def changelog_entries(path):
+    """A changelog file as [(title, lines)], newest first."""
+    out = []
+    for b in re.split(r"(?m)^(?=.+\n=+[ \t]*$)", read(path)) if os.path.isfile(path) else []:
+        if re.match(r".+\n=+[ \t]*(\n|$)", b):
+            title, _, body = b.split("\n", 2) if b.count("\n") > 1 else (b.split("\n")[0], "", "")
+            out.append((title.strip(), [l for l in body.split("\n") if l.strip()]))
+    return out
+
+
+def source_changes(title):
+    """The source changes under this title in changelogs/source.txt ([] when there are none)."""
+    p = os.path.join(REPO, "changelogs", "source.txt")
+    es = changelog.source_blocks(read(p)) if os.path.isfile(p) else []
+    return next((ls for t, ls in es if t == title), None) or \
+        next((ls for t, ls in es if t and title and t != changelog.NO_TITLE and (t in title or title in t)), [])
+
+
+NOTES = ("Source changelog", "Pulled back", "Put back", "Reason")
+
+
+def notes_in(message):
+    """The "Name: value" lines upload leaves in a release's commit message."""
+    return dict(re.findall(r"(?m)^(%s): (.+?)\s*$" % "|".join(NOTES), message or ""))
+
+
+def release_notes(device, ref="HEAD"):
+    """notes_in() of the commit that last changed this phone's build."""
+    r = subprocess.run(["git", "-C", REPO, "log", "-1", "--format=%B", ref, "--", "builds/*/%s.json" % device],
+                       capture_output=True, encoding="utf-8", errors="replace")
+    return notes_in(r.stdout) if r.returncode == 0 else {}
+
+
 def state_from_ota(device, conf):
     """A phone's latest release, as this repo has it (builds/*/<device>.json + its changelog)."""
     for variant in ("gapps", "vanilla"):
@@ -603,16 +644,15 @@ def state_from_ota(device, conf):
     else:
         return None
     src, dev = [], []
-    cl = os.path.join(REPO, "changelogs", device + ".txt")
-    if os.path.isfile(cl):
-        blocks = re.split(r"(?m)^(?=.+\n=+[ \t]*$)", read(cl))
-        newest = next((b for b in blocks if re.match(r".+\n=+[ \t]*(\n|$)", b)), "")
-        cur = None
-        for l in newest.split("\n")[2:]:
-            if l.strip() in ("Source changes:", "Device changes:"):
-                cur = src if l.strip().startswith("Source") else dev
-            elif l.strip() and cur is not None:
-                cur.append(l)
+    title, lines = next(iter(changelog_entries(os.path.join(REPO, "changelogs", device + ".txt"))), ("", []))
+    cur = dev
+    for l in lines:
+        if l.strip() in ("Source changes:", "Device changes:"):
+            cur = src if l.strip().startswith("Source") else dev
+        elif l.strip() != NOTHING_OWN:
+            cur.append(l)
+    from_ = release_notes(device).get("Source changelog")
+    src = src or ([] if from_ == "none" else source_changes(from_ or title) or source_changes(title))
     when = _format_date(e.get("timestamp"))
     return {"values": {"model": device_model(device, conf), "device": device, "version": e.get("version", ""),
                        "android": conf.get("ANDROID_VERSION") or "17", "status": e.get("buildtype", ""),
@@ -653,6 +693,118 @@ def latest(conf, device, state_dir=None):
             return s
     say("📦 %s: no release yet, so sample values are used" % device)
     return sample_state(conf, device)
+
+
+SELF = "self"
+TEST_NOTE = "🧪 <b>Test build, not public yet.</b> Please don't share the link."
+VOTES = ("👍 Works great", "👎 Found a problem")
+
+
+def testers_message(state, conf):
+    """The testers' message for a maintainer who sends it: (the whole text, a link that opens Telegram
+    with a short one filled in)."""
+    V, L = state["values"], state.get("links") or {}
+    text, _, _ = render(state, dict(conf, PROJECT_TAGS=""), None)
+    asks = "👍 if it works. Found a problem? Tell me what you did and send a log."
+    boot = ["Boot images: " + L["boot"]] if L.get("boot") else []
+    whole = "\n".join([plain(TEST_NOTE), "", plain(text).strip(), "", "Download: " + L["download"]] + boot + ["", asks])
+    short = "\n".join(["🧪 %s %s test build for the %s. Not public yet, please don't share the link." % (
+        V.get("project") or conf.get("PROJECT_NAME") or "Alch3myOS", V["version"], V["model"])] + boot + [asks])
+    return whole, "https://t.me/share/url?" + urllib.parse.urlencode({"url": L["download"], "text": short},
+                                                                    quote_via=urllib.parse.quote)
+
+
+def send_testers(state, conf, chat):
+    """The release's post for the tester group, with direct links, then a poll under it.
+    Returns {"chat", "post", "poll"}, or None when it couldn't be sent."""
+    V = state["values"]
+    conf = dict(conf, TG_DOWNLOAD="direct", TG_BUTTONS="download boot")
+    conf.pop("TG_BUTTONS_" + V["device"], None)
+    banner = banner_for(conf, V["device"], None, V.get("version", ""))
+    text, kb, _ = render(state, conf, None, fit_caption=bool(banner))
+    tg = Tg(conf["TG_TOKEN"])
+    r, _ = send_one(tg, chat, TEST_NOTE + "\n\n" + text, kb, banner, False)
+    moved = (r.get("parameters") or {}).get("migrate_to_chat_id")
+    if moved:
+        chat = str(moved)
+        r, _ = send_one(tg, chat, TEST_NOTE + "\n\n" + text, kb, banner, False)
+    if not r.get("ok"):
+        say("   ❌ %s: %s%s" % (chat, r.get("description"), hint(r.get("description") or "")))
+        return None
+    out = {"chat": chat, "post": r["result"]["message_id"], "poll": None}
+    out["poll"] = send_poll(conf, chat, V, out["post"])
+    return out
+
+
+def send_poll(conf, chat, V, under=None):
+    r = Tg(conf["TG_TOKEN"]).call("sendPoll", {
+        "chat_id": chat, "question": "Is %s for the %s good to go?" % (V.get("version"), V.get("model")),
+        "options": [{"text": v} for v in VOTES], "is_anonymous": False,
+        "reply_parameters": {"message_id": under, "allow_sending_without_reply": True} if under else None})
+    if r.get("ok"):
+        return r["result"]["message_id"]
+    say("   ⚠️  the poll didn't go out: %s" % r.get("description"))
+    return None
+
+
+def close_poll(conf, chat, poll):
+    """Closes the testers' poll. Returns ({"good": n, "bad": n} or None, why)."""
+    r = Tg(conf["TG_TOKEN"]).call("stopPoll", {"chat_id": chat, "message_id": poll})
+    if not r.get("ok"):
+        return None, r.get("description") or "no answer"
+    n = [o.get("voter_count", 0) for o in r["result"].get("options", [])]
+    return ({"good": n[0], "bad": n[1]} if len(n) == 2 else None), ""
+
+
+def pulled_text(state, conf):
+    """What a pulled back release's post says instead."""
+    esc = lambda s: html.escape(s or "", quote=False)
+    V, P = state["values"], state["pulled"]
+    now = P.get("now")
+    lines = ["⚠️ <b>Pulled back.</b> " + ("Please stay on %s for now." % esc(now) if now else
+                                         "Please wait for the next build.")]
+    if P.get("reason"):
+        lines.append(esc(P["reason"]))
+    lines += ["", "<s>%s %s for the %s</s>" % (esc(V.get("project") or conf.get("PROJECT_NAME") or "Alch3myOS"),
+                                              esc(V.get("version")), esc(V.get("model")))]
+    support = links(state, conf).get("support")
+    kb = [[{"text": conf.get("TG_LABEL_support") or LABELS["support"], "url": support}]] \
+        if (support or "").startswith("http") else []
+    return "\n".join(lines), {"inline_keyboard": kb}
+
+
+def change_posts(state, conf, text, kb):
+    """Edits every post of this release. Returns the chats where that didn't work."""
+    tg, bad = Tg(conf["TG_TOKEN"]), []
+    for chat, old in state.get("posted", {}).items():
+        if old.get("filename") == state["values"].get("filename") and not edit_one(tg, chat, old, text, kb):
+            bad.append(chat)
+    return bad
+
+
+def pull_back(device, filename, now, reason, conf, state_dir=None):
+    """Marks a release's posts as pulled back. Returns (ok, why)."""
+    state = load_state(device, state_dir)
+    if not state or state["values"].get("filename") != filename or not state.get("posted"):
+        return False, "its post isn't known here"
+    if not conf.get("TG_TOKEN"):
+        return False, "no bot token"
+    state["pulled"] = {"now": now, "reason": reason}
+    bad = change_posts(state, conf, *pulled_text(state, conf))
+    save_state(state, state_dir)
+    return (False, "couldn't edit it in %s" % ", ".join(bad)) if bad else (True, "")
+
+
+def put_back(device, filename, conf, state_dir=None):
+    """Undoes pull_back(). Returns (ok, why); (None, "") when the post wasn't marked."""
+    state = load_state(device, state_dir)
+    if not state or state["values"].get("filename") != filename or not state.get("pulled"):
+        return None, ""
+    state.pop("pulled")
+    text, kb, _ = render(state, conf, None, fit_caption=True)
+    bad = change_posts(state, conf, text, kb)
+    save_state(state, state_dir)
+    return (False, "couldn't edit it in %s" % ", ".join(bad)) if bad else (True, "")
 
 
 def main(argv):

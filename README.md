@@ -6,7 +6,8 @@ Every maintainer releases the same way, from any build machine, uploading wherev
 
 **Contents:** [Quick start](#quick-start) · [Stuck? Type ?](#stuck-type-) ·
 [First-time setup](#first-time-setup) · [Where your files go](#where-your-files-go) ·
-[Telegram](#telegram) · [Releasing a build](#releasing-a-build) · [Changelogs](#changelogs) ·
+[Telegram](#telegram) · [Releasing a build](#releasing-a-build) · [After a release](#after-a-release) ·
+[Changelogs](#changelogs) ·
 [Flashing instructions](#flashing-instructions) · [The Telegram post](#the-telegram-post) ·
 [Settings](#settings) · [For scripts](#for-scripts) · [Troubleshooting](#troubleshooting) ·
 [For the project lead](#for-the-project-lead)
@@ -20,9 +21,20 @@ Every maintainer releases the same way, from any build machine, uploading wherev
 upload --setup        # once per build machine (also signs in the GitHub CLI if you need it)
 upload --doctor       # before a release: checks everything, changes nothing
 m bacon               # build
-upload                # release it (or: upload --yes, no questions)
-upload check          # any time: see the Telegram post (upload test sends it to your test group)
+upload                # one screen with everything filled in: Enter releases it
 ```
+
+| command | what it does |
+|---|---|
+| `upload` | shows one screen with everything filled in; Enter releases it |
+| `upload --yes` | the same with no questions (checks first) |
+| `upload --testers`, then `upload --public` | your testers get the build first, with or without a bot; then everyone gets that same build |
+| `upload verify` | is it really out? the download, the Updater, the website, Telegram |
+| `upload undo` | pulls a release back; run it again and it comes back |
+| `upload status` | every phone: which version, how old, whose |
+| `upload add` | a new phone |
+| `upload check`, `upload test` | shows the Telegram post, or sends it to your test group |
+| `upload help` | this list |
 
 `upload --setup` asks a few questions and checks each answer. `upload` then does the rest:
 it uploads the build, updates the phones' Updater and the website, and GitHub posts it to
@@ -37,8 +49,7 @@ walkthrough of that step. When something isn't set up, or a check fails, the wal
 comes up by itself with what to do, and `upload` offers to fix it right there:
 
 ```
- Checks
-   ✗ SourceForge login failed: Permission denied (publickey).
+ SourceForge login failed for you@frs.sourceforge.net: Permission denied (publickey).
  ┌ how to
  │ SourceForge, set up once:
  │   1. Make an account at sourceforge.net, and ask the project lead to add it to the
@@ -58,12 +69,14 @@ The same goes for git, pushing to GitHub, rclone, your server, Telegram and the 
 |---|---|---|
 | `builds/gapps/<device>.json` | the build the Updater offers | phones, the website's Downloads page |
 | `builds/vanilla/<device>.json` | the same, for builds without GMS | phones |
-| `changelogs/source.txt` | each release's source changes, once | the website's **Source changelog** |
-| `changelogs/<device>.txt` | each release's source changes + that phone's own | the phone's Updater, the website's **Device changelog** |
+| `changelogs/source.txt` | each release's source changes, written by the project leads | the website's **Source changelog**, the Telegram post |
+| `changelogs/<device>.txt` | that phone's own changes, each release | the phone's Updater, the website's **Device changelog** |
 | `instructions/<device>.md` | how to flash that phone | the website's flashing page, README on SourceForge |
 | `telegram/post.html`, `telegram/banner.png` | the Telegram release post | `upload` |
 | `tools/release.conf` | the project's shared settings | `upload` |
 | `tools/publish.py` | `upload` itself | you |
+| `tools/releases.py` | testers, undo, verify, status, add | `upload` |
+| `tools/changelog.py` | reads and writes the changelogs | `upload`, GitHub |
 | `tools/hosts.py`, `tools/sfupload.py` | uploading to SourceForge, rclone, a server | `upload` |
 | `tools/telegram.py` | makes, checks and sends the Telegram post | `upload`, you |
 | `tools/payload.py` | takes the release-signed boot images out of the ROM zip | `upload` |
@@ -189,6 +202,9 @@ channel is just `@channelname`. For a private one, type **f**: post any message 
 chat, press Enter, and setup lists the chats the bot has seen, with their IDs (they start with
 `-100`). It ends with a test post to your test group.
 
+**Your testers** (for `upload --testers`) don't need any of this: you can send them the build yourself. A
+bot of your own can also post it in your tester group, see [Testers first](#testers-first).
+
 > The bot token is a password. Only ever type it into setup, never into a chat, a web page or a repo.
 
 ---
@@ -200,36 +216,85 @@ m bacon
 upload            # or: upload grizzly
 ```
 
-1. **The build.** The newest Alch3myOS zip in `out/`. Built several phones? Pick one, or all.
-2. **What to do:**
-   - **Release it:** upload, update the Updater, push.
-   - **Upload files only:** no OTA update.
-   - **OTA update only:** the files are already uploaded.
-   - **Dry run:** shows everything it would do and changes nothing. Try this first.
-3. **What to upload:** the ROM zip, the IMGs, or both. The IMGs are the boot images
-   (`boot`, `init_boot`, `vendor_boot`, `dtbo`, `vendor_kernel_boot`, `recovery`: the ones the
-   phone has), taken out of the ROM zip
-   itself, so they're the release-signed ones. They go up as one `<device>-imgs.zip` (the
-   website's and the Updater's **IMGs** button links it), as the separate `.img` files (on
-   SourceForge the button opens the folder), or both: `IMGS_UPLOAD_MODE` in `tools/release.conf`,
-   else it asks.
-4. **Install instructions:** keep the phone's published ones (an empty file doesn't count), write
-   the standard ones, or edit them. See [Flashing instructions](#flashing-instructions).
-5. **Links in the Updater:** the buttons under the update (Telegram group, forum, donations). Change them for one phone or every phone; they're saved for next time.
-6. **Where it goes:** the plan for each phone, from your setup:
-   - `Enter`: it's right
-   - `f`: another folder, this time
-   - `h`: another place, for this phone
-   - `c`: check the login and make the folder now
-7. **Changelogs:** the release's source changes, then each phone's own. See [Changelogs](#changelogs).
-8. **Push and post:** push the OTA update now, and post to Telegram.
-9. **Checks:** nothing changes until these pass, or you say carry on anyway.
-   - the build is newer than what phones have (or the Updater won't offer it)
-   - the upload login works
-   - git can push (no write access? carry on: it commits, then offers a pull request from your
-     fork, the same as `upload --pr`)
-10. **Go.** It uploads with a progress bar, writes the JSON, changelogs and instructions,
-    commits, pushes, and posts. Phones see it in Settings > System > Updater within a few minutes.
+One screen shows the whole release, filled in from your setup and the phone's last release:
+
+```
+ ⚗  Alch3myOS release
+
+  1  Phone          Pixel 11 Pro (grizzly)
+  2  Build          Alch3myOS-1.2-grizzly-OFFICIAL-20270103-1200.zip  4.3 GB, 12 min ago
+  3  Files          ROM + boot images, each on its own
+  4  Goes to        sourceforge.net/projects/alch3myos/files/grizzly/  boot-images-1.2/ for the .img files
+  5  What's new     3 changes for the Pixel 11 Pro
+  6  Install steps  Standard, written for this build
+  7  Telegram       GitHub posts it to @Alch3myOS
+  8  Updater links  Telegram group
+
+     Source changes: 5 from changelogs/source.txt (January 3, 2027)
+
+  ✔ Newer than the build phones have now (1.1)
+  ✔ SourceForge login works (you@frs.sourceforge.net)
+  ✔ Can push to GitHub
+
+  Enter releases it   1-8 change one   t testers first   u files only   o already uploaded
+  d dry run   ? help   q quit
+```
+
+**Enter** uploads the files with a progress bar, writes the JSON, changelog and flashing steps,
+commits, pushes, and then looks whether it's [really out](#is-it-really-out). Phones see it in
+Settings > System > Updater within a few minutes.
+
+**A number** changes that line, and you come back to the screen:
+
+1. **Phone:** another phone you built, or all of them in one go.
+2. **Build:** an older zip in `out/`.
+3. **Files:** the ROM with the boot images each on its own, in one `<device>-imgs.zip`, or both ways; or
+   just the ROM. It starts with what the phone's last release had (`IMGS_UPLOAD_MODE` sets it for
+   good). The boot images (`boot`, `init_boot`, `vendor_boot`, `dtbo`, `vendor_kernel_boot`,
+   `recovery`: the ones the phone has) are taken out of the ROM zip itself, so they're the
+   release-signed ones. Separate files go in a folder of their own inside the phone's (`IMGS_FOLDER`,
+   `boot-images-1.2`), so its page is just the ROMs; on SourceForge the **IMGs** button opens that folder.
+4. **Goes to:** another folder this time (`f`), another folder for the `.img` files (`i`), another
+   place (`h`), or check the login and make the folders now (`c`).
+5. **What's new:** only this phone's own changes. See [Changelogs](#changelogs).
+6. **Install steps:** the standard ones, the website's as they are, or edit them. Steps someone changed by
+   hand are kept, with this build's file name in them. See [Flashing instructions](#flashing-instructions).
+7. **Telegram:** shows the real post for this build.
+8. **Updater links:** the buttons under the update (Telegram group, forum, donations), for one
+   phone or every phone. They're saved for next time.
+
+**A letter** does something else than releasing: `t` [testers first](#testers-first), `u` only uploads the
+files, `o` only tells the phones (the files are online already), `d` a dry run that shows every step
+and changes nothing. Try that one first.
+
+A **✗** is something that isn't ready: not newer than what phones have, a login that doesn't
+work, no way to push. Press Enter and `upload` offers to fix it, or says how. Nothing is uploaded or
+changed before that.
+
+### Testers first
+
+```sh
+upload --testers      # or t on the screen
+upload --public       # when they're happy
+```
+
+`--testers` uploads the build to a `testing` folder inside the phone's. The Updater, the website and the
+channel don't change. The folder isn't linked anywhere, but someone who looks through your files can
+find it. The first time, it asks how your testers get the build, and remembers it:
+
+- **I send it to them.** No bot needed. It writes the message with the links and what's new, and a link
+  that opens Telegram with a short one filled in: pick your group and tap Send. The message is also in
+  `<device>-testers.txt` next to the build, and works in any chat, Discord and WhatsApp too.
+- **My bot posts it** in your tester group, with a poll ("Works great", "Found a problem"). Every
+  maintainer has a bot and a group of their own. No bot yet? Talk to **@BotFather**, send `/newbot` and
+  copy the token. Then open the link it shows and pick your group: that adds the bot, and `upload` finds
+  the group by itself.
+
+`upload --setup` changes it later (`TELEGRAM_TESTERS_CHAT_ID`: the group's ID, or `self`).
+
+`--public` shows the votes if there's a poll, and closes it. Then it moves the files out of the testing folder and
+releases that same build, with the notes and install steps you picked. Nothing is uploaded twice. Someone
+found a problem? Then it asks first, and can start a new poll. The build has to be in `out/` still.
 
 ### Releasing without push access
 
@@ -277,52 +342,94 @@ the IMGs go up, the Telegram bot and chats, and zstd.
 m bacon && upload --yes          # or: upload --yes grizzly
 ```
 
-`upload --yes` releases the newest build of each of your phones with `upload`'s usual choices,
-no questions: the ROM zip and IMGs, the published flashing steps (or standard ones), changelogs
-from recent commits, push, post. It runs every check first (git, the upload login, pushing, newer
-than what phones have); if one fails it stops before anything is uploaded and shows the fix. A
-phone you upload by hand needs the menu (`upload`), since it asks for the links.
+`upload --yes` releases the newest build of each of your phones the way the screen has it filled in,
+no questions. Every check runs first; if one fails it stops before anything is uploaded and shows
+the fix. A phone you upload by hand needs the screen (`upload`), since it asks for the links.
 
 A copy of the announcement as plain text is saved next to the build
 (`<device>-announcement.txt`), for XDA or anywhere else.
 
 ---
 
-## Changelogs
+## After a release
 
-Each release has two parts:
+### Is it really out?
 
-- **Source changes:** what changed for every phone (frameworks, Settings, ArcaniumUI...). Written
-  once per release in `changelogs/source.txt`, and every phone released with it shows the same text.
-- **Device changes:** that phone's own (device tree, kernel, vendor). Written in
-  `changelogs/<device>.txt`, together with that release's source changes, which is what the
-  phone's Updater shows.
-
-**Writing the source changes yourself?** Put them on top of `changelogs/source.txt` on GitHub before
-you run `upload`:
+Every release ends with a check from the outside, the way a user would see it:
 
 ```
-December 27, 2026 - Alch3myOS 1.1
-=================================
+ Is 1.2 for the Pixel 11 Pro really out?  (Ctrl+C stops looking; nothing changes)
+   ✔ Download works: 4.3 GB, the same size as the build
+   ✔ Boot images: 5 files in their folder
+   ✔ The Updater offers 1.2
+   ✔ The website shows it, with its changelog and install steps
+   ✔ The Telegram post is up in @Alch3myOS
+ Everything is out.
+```
+
+SourceForge and GitHub can need a few minutes, so it keeps looking for up to 20, and says what it's
+waiting for. `upload verify grizzly` looks again any time. `CHECK_RELEASE=no` in your
+`~/.config/alch3my/release.conf` leaves it out after a release.
+
+### Pulling a release back
+
+```sh
+upload undo           # or: upload undo grizzly
+```
+
+The phone's Updater, its changelog and the website go back to the build before it (or to none, if it was
+the first), and the Telegram post says it was pulled back, with your reason. The ROM moves to a
+`pulled-back` folder next to where it was, so old links stop working, but it isn't deleted.
+
+Run `upload undo` again and the release comes back, post and all. (GitHub remembers its posts for about a
+week after the last push here. A post older than that has to be edited by hand.)
+
+Phones that installed it already stay on it, because an Updater never goes back to an older build. They
+get your next one.
+
+### Every phone at a glance
+
+```sh
+upload status             # version, build date and maintainer of every phone
+upload status --behind    # only the phones that aren't on the newest version
+upload status --missing   # only the phones without a build
+upload status --links     # tries every download too
+```
+
+---
+
+## Changelogs
+
+Each release has two parts, and `upload` only ever writes the second:
+
+- **Source changes:** what changed for every phone. The project leads write them by hand in
+  `changelogs/source.txt`. Nothing makes them automatically, and `upload` never changes the file.
+- **Device changes:** that phone's own (device tree, kernel, vendor). They're all that's in
+  `changelogs/<device>.txt`, which is what the phone's Updater shows.
+
+`upload` gets the newest `source.txt` from GitHub, shows what it found under the screen, and gives the
+phone's own entry the same title. The website and the Telegram post put the two together by that title.
+
+**Writing the source changes (project leads):** put them on top of `changelogs/source.txt` on GitHub before
+the first phone of a version is released:
+
+```
+January 3, 2027 - Alch3myOS 1.2
+===============================
 • One change per line
 ```
 
-The version in the title is optional. `upload` gets the newest `source.txt` from GitHub first and uses
-the entry when it's this version's (or the newest one, when it names no version) and at most
-`CHANGELOG_DAYS` days old. An older one is a key away: `p`. `upload --doctor` says which one it found.
+The version in the title is optional. With one, that entry goes with that version. Without one, the
+newest entry goes with the version being released, unless phones went out with it as another version
+already. Nothing there for this version yet? `upload` says so and asks before it releases without them.
 
-Without one, `upload` writes them from the last few days of commits (`CHANGELOG_DAYS`, default 4). The
-device changes always come from there. They're split by repo: device, kernel and vendor repos count as
-device changes; source changes come only from the core repos in `SOURCE_CHANGELOG_REPOS`
-(frameworks/base, Settings, ArcaniumUI, Launcher3, vendor/extras, vendor/alch3my). Merges, fixups,
-translation imports and repeats are left out.
-At each part you can:
+**This phone's changes** (5 on the screen) start with the last few days of commits in its own repos: device
+tree, kernel and vendor (`CHANGELOG_DAYS`, default 4). Merges, fixups, translation imports and
+repeats are left out, and so is everything outside those repos. You can:
 
 - `Enter`: use them
-- `r`: remake them from the commits
-- `p`: use the source changes `source.txt` has, when they weren't picked already
-- `e`: edit them in your editor (the source changes: project leads only, as they're for every phone;
-  a `Source changes:` section in a build's own notes is dropped)
+- `e`: edit them in your editor
+- `r`: make them again from the commits
 - `n`: none
 
 Keep them short and in plain words: they're read by users.
@@ -334,9 +441,9 @@ newest entry of `changelogs/<device>.txt`, with links to the full changelogs). T
 | link | shows |
 |---|---|
 | `alch3myos.github.io/changelog.html?view=source` | the **Source changelog**, every release (the default view) |
-| `alch3myos.github.io/changelog.html?device=grizzly` | the **Device changelog** of that phone, with each release's source changes folded under it |
+| `alch3myos.github.io/changelog.html?device=grizzly` | the **Device changelog** of that phone: only its own changes |
 
-The Telegram post's **Source changelog** and **Device changelog** buttons go to those pages.
+The Telegram post's **Changelog** button goes there too.
 
 ---
 
@@ -348,7 +455,8 @@ next to the files on SourceForge as their README. `upload` offers standard steps
 from stock, and updating), written for that phone and its stock build: the `fastboot` lines are the
 partition images the ROM zip's payload really has, and the IMGs step matches how they were
 uploaded (unzip the zip, or download the `.img` files). `INSTALL_NOTE_<device>` adds a note at the
-end. Choose "Edit them" to change them; they're plain Markdown.
+end. Choose "Edit them" to change them; they're plain Markdown. Steps that were changed by hand stay
+as they are from then on, with the new build's file name filled in.
 
 ---
 
@@ -356,27 +464,27 @@ end. Choose "Edit them" to change them; they're plain Markdown.
 
 ```
 [ banner ]
-🧪 Alch3myOS Update
+⚗️ Alch3myOS 1.2 for the Pixel 11 Pro
 
-📱 Pixel 11 Pro · grizzly
-🧬 1.2 · Android 17 · OFFICIAL
-👤 Pyrtle93
-📅 December 4, 2026 · 2.4 GB
+📱 grizzly · Android 17 · Official
+📅 January 3, 2027 · 4.3 GB
+👤 Maintained by Pyrtle93
 
 What's new
-Source
-• Revert GC, view cache and input hacks
-• New about phone page
+• Dynamic Island cards for timers and calls
+• Settings opens faster
 Pixel 11 Pro
-• Bind Doze prox sensor
-…and 3 more in the changelogs
+• January firmware
 
 #Alch3myOS #grizzly
 
-[            ⬇️ Download            ]
-[ 📜 Source changelog ]  [ 📱 Device changelog ]
-[         💬 Support Group          ]
+[ ⬇️ Download ]  [ 🧩 Boot Images ]
+[ 📝 Changelog ]  [ 📖 How to Flash ]
+[         💬 Support Group         ]
 ```
+
+What's new is the version's entry in `changelogs/source.txt`; the part under the phone's name is that
+phone's own changes.
 
 **Download** opens the phone's card on the website's Downloads page
 (`alch3myos.github.io/downloads.html#grizzly`): **Download now**, **IMGs**, and the phone's
@@ -465,7 +573,8 @@ Set it up once (project lead):
 
 Only a build that's new in the push gets posted, squashed and force-pushed or not. One that failed (a
 link that didn't work yet, or Telegram said no) is tried again on the next push, or right away with
-"Re-run jobs" on the failed run. What's posted already isn't posted again.
+"Re-run jobs" on the failed run. What's posted already isn't posted again. A release that's pulled
+back (`upload undo`) gets its post marked, and unmarked when it comes back.
 Releases merged from pull requests are posted the same way: a merge is a push to branch 17.
 Pull requests themselves are checked by `.github/workflows/pr-check.yml` (`tools/ci.py --pr`):
 no secrets, nothing posted, safe for forks. From then on `upload` (and `upload --yes`) push and
@@ -495,15 +604,15 @@ Two files. Later lines win, and `KEY_<device>` wins over `KEY` for one phone.
 |---|---|
 | `SF_PROJECT` | the SourceForge project (`alch3myos`) |
 | `OTA_BRANCH` | the branch the Updater reads (`17`) |
-| `CHANGELOG_DAYS` | how many days of commits the changelog covers (4) |
+| `CHANGELOG_DAYS` | how many days of a phone's own commits its changes start with (4) |
 | `MODEL_<device>` | each phone's name, for the release's title on GitHub (`Pixel 11 Pro: 1.1 Update`), the posts, the flashing steps and the website's phone list |
 | `MAINTAINER_<device>` | who maintains each phone |
 | `IDS_<device>` | its model numbers, so the website recognises a visitor's phone |
 | `TELEGRAM`, `FORUM`, `PAYPAL`, `RECOVERY` | the Updater's buttons (`RECOVERY` = a fixed IMGs link) |
 | `BOOT_ZIP_NAME_FORMAT` | the IMGs zip's name (`{device}-imgs.zip`; also `{version}` `{date}` `{rom}`) |
-| `IMGS_UPLOAD_MODE` | how the IMGs go up: `ask`, `zip`, `extract` (separate `.img` files) or `both` |
+| `IMGS_FOLDER` | the folder separate `.img` files get inside the phone's (`boot-images-{version}`; empty: next to the ROM) |
+| `IMGS_UPLOAD_MODE` | how the IMGs go up: `ask` (what the phone's last release had, changed with 3 on the screen), `zip`, `extract` (separate `.img` files) or `both` |
 | `SF_UPLOAD_README` | `yes`: the flashing steps also go up as README.md on SourceForge (default `no`) |
-| `SOURCE_CHANGELOG_REPOS` | the repos source changes come from |
 | `INSTALL_NOTE_<device>` | a note at the end of that phone's flashing steps |
 | `TG_BUTTONS`, `TG_LABEL_x`, `TG_LINK_x` | the post's buttons |
 | `TG_DOWNLOAD` | `website` (default: the Download button opens the phone's card on the website) or `direct` (the zip) |
@@ -528,7 +637,9 @@ Two files. Later lines win, and `KEY_<device>` wins over `KEY` for one phone.
 | `UPLOAD_TOOL` | `rsync` or `scp` (default: rsync if you have it) |
 | `TELEGRAM_BOT_TOKEN` | your bot's token |
 | `TELEGRAM_CHAT_ID`, `TG_CHAT_ID_<device>` | your release chats (comma between), and chats for one phone only |
-| `TELEGRAM_TEST_CHAT_ID` | your test group |
+| `TELEGRAM_TEST_CHAT_ID` | your test group, for trying the post |
+| `TELEGRAM_TESTERS_CHAT_ID` | for `upload --testers`: the group your bot posts in, or `self` when you send it yourself |
+| `CHECK_RELEASE` | `no`: don't look whether a release is really out after it |
 | `TELEGRAM_THREAD_ID` | a topic in a group with topics |
 
 ---
@@ -547,10 +658,11 @@ python3 vendor/OTA/tools/publish.py out/target/product/grizzly/Alch3myOS-1.2-gri
 | `--upload` | upload where your setup says for that phone |
 | `--url URL` / `--boot-url URL` | the links, when the files are already uploaded (leave out `--upload`) |
 | `--boot-zip FILE` | the IMGs zip: uploaded, linked in the Updater and on the website |
+| `--imgs-folder NAME` | the folder separate `.img` files go in this time (`""`: next to the ROM) |
 | `--imgs-mode zip\|extract\|both` | how `--boot-zip` goes up (default `IMGS_UPLOAD_MODE`, else zip) |
-| `--changelog FILE` | your notes; only their `Device changes:` count |
+| `--changelog FILE` | this phone's changes; a `Source changes:` part in them is left out |
 | `--device-notes FILE` | this phone's changes from their own file |
-| `--git-changelog SRC` | make the notes from the last `CHANGELOG_DAYS` days of commits in the tree `SRC` |
+| `--git-changelog SRC` | make them from the last `CHANGELOG_DAYS` days of the phone's own commits in the tree `SRC` |
 | `--instructions FILE` | the flashing steps (Markdown) |
 | `--where FOLDER` | another folder on the host, this time |
 | `--commit` / `--push` | commit, or commit and push, this repo |
@@ -589,7 +701,10 @@ the header of `tools/telegram.py` describes the file.
 | `📌 couldn't pin` | channel: "Edit messages of others"; group: "Pin messages" |
 | `can't parse entities` | a broken tag in `telegram/post.html`; it was sent as plain text; `upload check` names it |
 | the picture and text came separately | over 1,024 characters: lower `TG_CHANGES_MAX` |
-| a phone doesn't see the update | `python3 vendor/OTA/tools/publish.py --check`; was it pushed?; is it newer? |
+| `changelogs/source.txt has nothing for …` | the project leads haven't written this version's source changes yet; ask them, or release without |
+| `No Telegram post … GitHub's check failed` | open the link it gives, fix what the run says, press "Re-run jobs" there, then `upload verify` |
+| `isn't in out/ anymore` (`--public`) | copy the ROM zip back to where it was; it's needed for the checksums and boot images |
+| a phone doesn't see the update | `upload verify <phone>` says which part isn't there |
 
 ---
 
@@ -600,26 +715,24 @@ the header of `tools/telegram.py` describes the file.
 Applications come in from [alch3myos.github.io/maintain.html](https://alch3myos.github.io/maintain.html)
 as issues on this repo, each with the lines for step 1 ready to copy at the end.
 
-1. Add their phone to `tools/release.conf`. The website lists it from then on, so there's nothing
-   to change there:
-   ```
-   MODEL_houji=Xiaomi 14
-   MAINTAINER_houji=TheirName
-   IDS_houji=23127PN0CC,23127PN0CG
-   ```
-   `IDS_` (optional) are its model numbers: the website uses them to recognise a visitor's phone.
+1. Add their phone: `upload add houji` asks its name and who maintains it, then sets up its Updater
+   JSON, changelog and install page, and pushes. The website lists it from then on, so there's
+   nothing to change there. `IDS_houji=23127PN0CC,23127PN0CG` in `tools/release.conf` (optional) are its
+   model numbers: the website uses them to recognise a visitor's phone.
 2. If they'll use SourceForge: add their account to the project (Admin > User Permissions).
    `upload --doctor` tells them when it's done.
 3. No write access needed: their releases come as pull requests. Give write access only to
    people who should release without review.
 
-They then `repo sync`, run `upload --setup`, and release with `upload`.
+They then `repo sync`, run `upload --setup`, and release with `upload`. `getphone houji` (in the ROM's
+source) downloads the phone's device tree, kernel and vendor files.
 
 **Reviewing a release pull request**
 
 The "Release pull request check" on it says whether every JSON loads, the build is newer than
 what phones have, and the links download; a warning means it changes more than builds/,
-changelogs/ and instructions/. Merge it, and phones get the update and GitHub posts it.
+changelogs/ and instructions/, or that it touches `changelogs/source.txt`, which only you write. Merge
+it, and phones get the update and GitHub posts it.
 
 **Changing the look of every post**
 

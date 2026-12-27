@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 # Alch3myOS release publisher: one ROM zip in, everything the Updater needs out.
 #
-#   upload                               (after `. build/envsetup.sh`) a menu asks for everything
-#   upload --setup                       first time: where your files go, Telegram, git (any time again)
-#   upload --yes [phone]                 release your phones' newest builds with no questions (checks first)
-#   upload check [phone]                 show the Telegram post for the phone's latest release; sends nothing
-#   upload test [phone]                  send that post to your test group
-#   python3 tools/publish.py [device]    the same menu
+#   upload [phone]             one screen with everything filled in: Enter releases it
+#   upload --yes [phone]       the same with no questions (checks first)
+#   upload --testers [phone]   only for your testers; then upload --public
+#   upload undo [phone]        pull a release back (again: put it back)
+#   upload verify [phone]      is it really out? download, Updater, website, Telegram
+#   upload status              every phone: which version, how old, whose
+#   upload add [codename]      a new phone
+#   upload check | test        show the Telegram post, or send it to your test group
+#   upload --setup             first time: where your files go, Telegram, git (any time again)
+#   upload help                this list
 #   python3 tools/publish.py ROM.zip [options]   no questions, for scripts
 #
 # It:
@@ -16,17 +20,16 @@
 #      any rclone remote, your own server, or by hand (tools/hosts.py; `upload --setup`)
 #   3. writes builds/gapps/<device>.json in exactly the format packages/apps/Updater reads
 #      (every field it requires, valid JSON, newest build first)
-#   4. adds a dated entry to changelogs/<device>.txt (--changelog FILE or --changelog-text)
+#   4. adds the phone's own changes to changelogs/<device>.txt
 #   5. optionally commits and pushes this repo        (--commit, --push)
 #   6. optionally posts the release to Telegram        (--post; tools/telegram.py, telegram/)
 #
 # What goes where in this repo:
 #   builds/<variant>/<device>.json   the build the Updater offers (and the website lists)
-#   changelogs/source.txt            each release's source changes, once, shared by every phone
-#   changelogs/<device>.txt          what that phone's Updater shows: the release's source changes
-#                                    plus the phone's own device changes
-#   instructions/<device>.md         install steps: the website's Downloads page, and README.md
-#                                    next to the files on SourceForge
+#   changelogs/source.txt            what changed for every phone. Only the project leads write it;
+#                                    upload reads it and never changes it
+#   changelogs/<device>.txt          what that phone's Updater shows: only that phone's changes
+#   instructions/<device>.md         install steps: the website's Downloads page
 #
 # Options:
 #   --device NAME          if it can't be told from the file name
@@ -35,15 +38,13 @@
 #   --boot-url URL         the boot images zip's link (when you uploaded it yourself)
 #   --upload               upload first, where `upload --setup` says for this phone
 #   --post                 post the release to Telegram after the commit/push
-#   --setup                set up (or change) where your files go, Telegram and git
 #   --extra FILE           also upload this file next to the zip; repeatable
 #   --boot-zip FILE        the boot images zip: uploaded, and linked in the JSON ("recovery")
 #   --imgs-mode MODE       how it goes up: zip, extract (each .img) or both (IMGS_UPLOAD_MODE)
 #   --where FOLDER         the folder for this build on its host (default from your settings, e.g. {device}/{version})
-#   --changelog FILE       notes; "Source changes:" / "Device changes:" sections are split
+#   --changelog FILE       this phone's changes (a "Source changes:" part in it is left out)
 #   --changelog-text TEXT  same, inline
-#   --device-notes FILE    this phone's own changes (source changes come from the core repos'
-#                          commits only: SOURCE_CHANGELOG_REPOS)
+#   --device-notes FILE    the same as --changelog
 #   --instructions FILE    install instructions (Markdown)
 #   --keep N               how many builds to keep in the JSON (default 1: the Updater shows the newest)
 #   --conf FILE            settings (default tools/release.conf)
@@ -52,9 +53,8 @@
 #   --doctor               check the whole release setup, change nothing
 #   --pr                   push the committed release, or open a pull request from your fork
 #   --reupload / --repost  upload / post again, although this build already was (checkpoints)
-#   --git-changelog SRC    no --changelog given? write one from the last CHANGELOG_DAYS (4) days of
-#                          commits to the Alch3myOS repos in the source tree SRC, split into
-#                          source and device changes (--days N for another number)
+#   --git-changelog SRC    no --changelog given? this phone's changes from the last CHANGELOG_DAYS (4)
+#                          days of commits in the source tree SRC (--days N for another number)
 #   --target-dir DIR       the device tree (e.g. device/google/grizzly): device, kernel and vendor
 #                          repos only count toward the changelog when this device uses them
 #   --out DIR              write the results to DIR instead of this repo (no commit, no push):
@@ -81,6 +81,12 @@ import sfupload  # noqa: E402
 import payload  # noqa: E402
 import hosts  # noqa: E402
 import telegram as tgpost  # noqa: E402
+import changelog  # noqa: E402
+from changelog import DEVICE, clean_lines, device_part, entries, head_for, head_info, \
+    put_entry, source_blocks  # noqa: E402
+
+if __name__ == "__main__":
+    sys.modules["publish"] = sys.modules["__main__"]
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 C = {"b": "\033[1m", "d": "\033[2m", "g": "\033[38;5;48m", "c": "\033[38;5;51m",
@@ -271,24 +277,6 @@ def mark_checkpoint(key, step, value):
     save_checkpoint(key, cp)
 
 
-def clean_changelog_lines(lines):
-    """Changelog lines without merges, fixups, squashes, translation imports or repeats.
-    Bullets stay as they are, plain lines become "• " bullets, "Heading:" lines stay."""
-    seen = set()
-    cleaned = []
-    noise_re = re.compile(r"^[-•*]?\s*(?:Merge\b|fixup!|squash!|Automatic translation import)", re.I)
-    for raw in lines:
-        s = raw.strip()
-        if not s or noise_re.match(s):
-            continue
-        norm = re.sub(r"^[-•*]\s*", "", s).strip().lower()
-        if norm in seen:
-            continue
-        seen.add(norm)
-        cleaned.append(raw if s.startswith(("-", "•")) or s.endswith(":") else "• " + s)
-    return cleaned
-
-
 def generate_website_instructions(rom_path, device, version, imgs_mode="zip", extra_notes="",
                                   conf=None, boot_name=None):
     """The flashing steps for the website (instructions/<device>.md): the standard ones, with the
@@ -401,12 +389,34 @@ def imgs_names(boot_zip_name, boot_imgs, mode):
         ([boot_zip_name] if mode in ("zip", "both") and boot_zip_name else [])
 
 
-def imgs_link(conf, device, version, folder, boot_zip, mode, planned=False):
-    """The Updater's IMGs link: the zip's own link, or, with separate .img files only, the
+def imgs_link(conf, device, version, folder, boot_zip, mode, planned=False, sub=""):
+    """The Updater's IMGs link: the zip's own link, or, with separate .img files only, their
     folder's page where the host has one ("" when it hasn't)."""
     if (_imgs_mode(mode) or "zip") in ("zip", "both"):
         return hosts.link(conf, device, version, folder, os.path.basename(boot_zip), planned=planned)
-    return hosts.folder_link(conf, device, version, folder)
+    return hosts.folder_link(conf, device, version, folder, sub)
+
+
+def upload_files(conf, device, folder, files, sub, key=None, again=False):
+    """Uploads a build's files, the .img ones into their own folder (sub). What's up already isn't
+    sent twice (key: the build's checkpoint). Raises HostError."""
+    host = hosts.host_of(conf, device)
+    imgs = [f for f in files if sub and f.endswith(".img")]
+    done = {} if again or host == "manual" else load_checkpoint(key).get("uploaded") or {}
+    for part, where, fs in (("", folder, [f for f in files if f not in imgs]), ("imgs", hosts.under(folder, sub), imgs)):
+        if not fs:
+            continue
+        names = sorted(os.path.basename(f) for f in fs)
+        was = done.get("imgs") or {} if part else done
+        if was.get("host", done.get("host")) == host and was.get("folder") == where and set(names) <= set(was.get("files") or []):
+            print(" %s✔ Already uploaded on %s: %s (--reupload sends them again)%s" % (
+                C["g"], was.get("at", "?"), ", ".join(names), C["0"]))
+            continue
+        hosts.upload(conf, device, where, fs)
+        if host != "manual" and key:
+            now = {"host": host, "folder": where, "files": names, "at": time.strftime("%Y-%m-%d %H:%M")}
+            up = load_checkpoint(key).get("uploaded") or {}
+            mark_checkpoint(key, "uploaded", dict(up, imgs=now) if part else dict(now, **({"imgs": up["imgs"]} if up.get("imgs") else {})))
 
 
 def run_doctor(conf):
@@ -448,14 +458,13 @@ def run_doctor(conf):
     catch_up(conf)
     built = find_builds()
     version = NAME_RE.match(os.path.basename(built[0][1])).group("version") if built else None
-    days = int(conf.get("CHANGELOG_DAYS") or 4)
-    found = release_source(version, days) if version else None
-    newest = next((t for t, ls, _ in source_blocks(source_text()) if ls), None)
+    found = release_source(version) if version else None
+    newest = next((t for t, _ in source_blocks(source_text())), None)
     if found:
         line("OK", "source changes for %s: \"%s\" in changelogs/source.txt (%d)" % (version, found[0], len(found[1])))
     elif version:
-        line("WARN", "changelogs/source.txt has nothing for %s from the last %d days%s, so upload makes them from "
-             "the commits" % (version, days, " (its newest: \"%s\")" % newest if newest else ""))
+        line("WARN", "changelogs/source.txt has nothing for %s yet%s: a project lead adds it" % (
+            version, " (its newest: \"%s\")" % newest if newest else ""))
 
     devices = (conf.get("MY_DEVICES") or "").split() or [d for d, _ in find_builds()][:1]
     if not devices:
@@ -509,57 +518,19 @@ def run_doctor(conf):
         else:
             line("FAIL", "Telegram bot token doesn't work: %s" % me.get("description"))
 
+    group = tg_conf.get("TG_TESTERS_CHAT_ID", "")
+    if group == tgpost.SELF:
+        line("OK", "testers: you send them the message (upload --testers)")
+    elif group:
+        ch = tgpost.Tg(token).call("getChat", {"chat_id": group}) if token else {"description": "no bot token"}
+        line("OK" if ch.get("ok") else "FAIL", "testers: your bot %s" % (
+            "posts in %s" % ((ch.get("result") or {}).get("title") or group) if ch.get("ok") else
+            "can't see %s (%s): upload --setup" % (group, ch.get("description"))))
+
     line("OK" if payload.zstd_available() else "WARN", "zstd payloads can be read" if payload.zstd_available()
          else "zstd payloads can't be read here: pip install zstandard")
     print("=== Audit Complete: %s ===" % ("all good" if not fails else "%d to fix" % len(fails)))
     return 1 if fails else 0
-
-
-def strip_user_source_changelog(text):
-    """Strip any user-entered Source changes section; users may only supply device changes."""
-    if not text:
-        return ""
-    out = []
-    in_source = False
-    for line in text.splitlines():
-        hdr = line.strip().rstrip(":").lower()
-        if hdr == "source changes":
-            in_source = True
-            continue
-        if hdr == "device changes":
-            in_source = False
-            out.append(line)
-            continue
-        if not in_source:
-            out.append(line)
-    return "\n".join(out).strip()
-
-
-DEFAULT_SOURCE_CHANGELOG_REPOS = [
-    "frameworks/base",
-    "packages/apps/Settings",
-    "packages/apps/ArcaniumUI",
-    "packages/apps/Launcher3",
-    "vendor/extras",
-    "vendor/alch3my",
-]
-
-
-def get_source_changelog_repos(conf=None):
-    """Return the prioritized list of repo paths for the Source changelog."""
-    raw = (conf or {}).get("SOURCE_CHANGELOG_REPOS", "").strip()
-    if raw:
-        return [r.strip().strip("/") for r in re.split(r"[\s,]+", raw) if r.strip()]
-    return list(DEFAULT_SOURCE_CHANGELOG_REPOS)
-
-
-def is_core_source_repo(rel_path, conf=None):
-    """True if rel_path matches one of the configured core Source changelog repos."""
-    norm = (rel_path or "").replace("\\", "/").strip("/")
-    for allowed in get_source_changelog_repos(conf):
-        if norm == allowed or norm.startswith(allowed + "/"):
-            return True
-    return False
 
 
 def make_entry(conf, device, info, version, url, recovery, style="lean"):
@@ -617,106 +588,7 @@ def check_all():
     return 1 if bad else 0
 
 
-SOURCE, DEVICE = "Source changes:", "Device changes:"
-HEAD_RE = re.compile(r"(?m)^(?=.+\n=+[ \t]*$)")
-
-
-def bullets(text):
-    """A notes text as tidy lines: bullets get a •, headings and blank lines stay."""
-    out = []
-    for l in text.strip().splitlines():
-        l = l.rstrip()
-        out.append(l if not l or l.startswith(("•", "-", " ", "=")) or l.endswith(":") else "• " + l)
-    return out
-
-
-def split_notes(text):
-    """A sectioned notes text -> (source lines, device lines, other lines)."""
-    parts = {SOURCE: [], DEVICE: [], None: []}
-    cur = None
-    for l in bullets(text):
-        if l.strip() in (SOURCE, DEVICE):
-            cur = l.strip()
-        elif l.strip():
-            parts[cur].append(l)
-    return parts[SOURCE], parts[DEVICE], parts[None]
-
-
-def entries(text):
-    """A changelog file -> [(head, body lines)], newest first."""
-    out = []
-    for blk in HEAD_RE.split(text):
-        ls = blk.strip("\n").splitlines()
-        if len(ls) >= 2 and re.fullmatch(r"=+\s*", ls[1]):
-            out.append((ls[0].strip(), [l for l in ls[2:]]))
-    return out
-
-
-def head_for(version, day=None):
-    day = day or datetime.date.today()
-    return "%s %d, %d - Alch3myOS %s" % (day.strftime("%B"), day.day, day.year, version)
-
-
-def put_entry(path_in, path_out, head, body_lines):
-    """Writes the entry on top, replacing an entry with the same head (a re-release that day)."""
-    old = read(path_in) if os.path.isfile(path_in) else ""
-    blocks = HEAD_RE.split(old)
-    old = "".join(b for b in blocks if b.split("\n", 1)[0].strip() != head).lstrip("\n")
-    os.makedirs(os.path.dirname(path_out), exist_ok=True)
-    with open(path_out, "w", encoding="utf-8") as f:
-        f.write("%s\n%s\n%s\n" % (head, "=" * len(head), "\n".join(body_lines).rstrip()) + ("\n" + old if old else ""))
-    return path_out
-
-
 SOURCE_TXT = os.path.join(REPO, "changelogs", "source.txt")
-MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
-MONTH_RE = r"(%s)[a-z]*\.?" % "|".join(MONTHS)
-DAY_RE = r"(\d{1,2})(?:st|nd|rd|th)?"
-DATE_RES = ((re.compile(r"(?i)\b%s\s+%s,?\s+(\d{4})\b" % (MONTH_RE, DAY_RE)), "mdy"),
-            (re.compile(r"(?i)\b%s\s+%s,?\s+(\d{4})\b" % (DAY_RE, MONTH_RE)), "dmy"),
-            (re.compile(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b"), "ymd"),
-            (re.compile(r"\b(\d{1,2})/(\d{1,2})/(\d{4})\b"), "mdy"))
-
-
-def head_info(head):
-    """A changelog title -> (its date or None, its version or None). The version is optional, and
-    so is how the date is written: "December 27, 2026 - Alch3myOS 1.1", "Dec 27 2026", "2026-12-27"."""
-    day = None
-    for rx, order in DATE_RES:
-        m = rx.search(head)
-        if not m:
-            continue
-        part = dict(zip(order, m.groups()))
-        month = part["m"].lower()[:3]
-        try:
-            day = datetime.date(int(part["y"]), MONTHS.index(month) + 1 if month in MONTHS else int(month),
-                                int(part["d"]))
-        except ValueError:
-            continue
-        head = head[:m.start()] + " " + head[m.end():]
-        break
-    m = re.search(r"(?i)(?<![\d.])v?(\d+\.\d+(?:\.\d+)?)(?![\d.])", head)
-    return day, m.group(1) if m else None
-
-
-def source_blocks(text):
-    """changelogs/source.txt -> [(title, lines, the text itself)], newest first. Notes above the
-    first underlined title count too: their first line is the title when it reads like one, else they have none (an empty one)."""
-    out = []
-    for blk in HEAD_RE.split(text.replace("\ufeff", "")):
-        ls = blk.strip("\n").splitlines()
-        body = [l for l in ls if l.strip()]
-        if not body:
-            continue
-        if len(ls) >= 2 and re.fullmatch(r"=+\s*", ls[1]):
-            out.append((ls[0].strip(), [l for l in ls[2:] if l.strip()], blk))
-        elif not body[0].lstrip().startswith(("•", "-", "*")) and \
-                (head_info(body[0])[0] or re.match(r"(?i)\s*alch3my\s?os\s+v?\d", body[0])):
-            out.append((body[0].strip(), body[1:], blk))
-        else:
-            out.append(("", body, blk))
-    return out
-
 
 GITHUB = {"ref": None}
 
@@ -778,15 +650,18 @@ def source_text():
 
 
 def released_as(title):
-    """The versions of the phones whose newest changelog entry has this title."""
+    """The versions that went out under this source.txt title, from this repo's history."""
     out = set()
-    for p in glob.glob(os.path.join(REPO, "builds", "*", "*.json")):
-        log = os.path.join(REPO, "changelogs", os.path.basename(p)[:-5] + ".txt")
-        es = entries(read(log)) if os.path.isfile(log) else []
-        if title and es and es[0][0] == title:
+    for log in glob.glob(os.path.join(REPO, "changelogs", "*.txt")):
+        d = os.path.basename(log)[:-4]
+        if d == "source" or title not in read(log):
+            continue
+        first = _git(REPO, "log", "--reverse", "--format=%H", "-S" + title, "--", "changelogs/%s.txt" % d).split()
+        for v in ("gapps", "vanilla"):
             try:
-                out.update(e.get("version") for e in json.loads(read(p)).get("response", [])[:1])
-            except (ValueError, AttributeError):
+                at = _git(REPO, "show", "%s:builds/%s/%s.json" % (first[0], v, d))
+                out.update(e.get("version") for e in json.loads(at).get("response", [])[:1])
+            except (IndexError, ValueError, AttributeError):
                 pass
     return out
 
@@ -798,69 +673,29 @@ def names_release(title, version):
     return ver == version if ver else not released_as(title) - {version}
 
 
-def release_source(version, days):
-    """This release's entry in changelogs/source.txt: (title, lines), or None. Its title names this
-    version, or it's the newest one and names none; and it's at most `days` days old."""
-    for i, (title, lines, _) in enumerate(source_blocks(source_text())):
-        day, ver = head_info(title)
-        if not lines or (ver is None and i > 0) or not names_release(title, version):
-            continue
-        if day is None:
-            at = _git(REPO, "log", "-1", "--format=%ct", GITHUB["ref"] or "HEAD", "--", "changelogs/source.txt").strip()
-            day = datetime.date.fromtimestamp(int(at)) if at else datetime.date.today()
-        if (datetime.date.today() - day).days <= days:
+def release_source(version):
+    """This version's entry in changelogs/source.txt: (title, lines), or None. That's the one that
+    names the version, or the newest one when it names none and no phone went out with it as another."""
+    for i, (title, lines) in enumerate(source_blocks(source_text())):
+        ver = head_info(title)[1]
+        if ver == version or (ver is None and i == 0 and names_release(title, version)):
             return title, lines
     return None
 
 
-def same_notes(a, b):
-    def bare(ls):
-        return [re.sub(r"^[-•*]\s*", "", l.strip()) for l in clean_changelog_lines(ls)]
-    return bare(a) == bare(b)
-
-
-def put_source(old_title, title, lines):
-    """Writes this entry of changelogs/source.txt where it already is (old_title), or on top."""
-    blocks = source_blocks(read(SOURCE_TXT)) if os.path.isfile(SOURCE_TXT) else []
-    new = "%s\n%s\n%s\n" % (title, "=" * len(title), "\n".join(lines).rstrip())
-    at = next((i for i, b in enumerate(blocks) if b[0] == old_title), None)
-    parts = [b[2].strip("\n") + "\n" for b in blocks]
-    if at is None:
-        parts.insert(0, new)
-    else:
-        parts[at] = new
-    os.makedirs(os.path.dirname(SOURCE_TXT), exist_ok=True)
-    with open(SOURCE_TXT, "w", encoding="utf-8") as f:
-        f.write("\n".join(parts))
-    return SOURCE_TXT
-
-
-def write_changelogs(device, version, src_lines, dev_lines, other_lines=(), out=None, src_title=None):
-    """changelogs/source.txt gets the release's source changes once (the same for every phone);
-    changelogs/<device>.txt, which the Updater shows, gets them plus this phone's own.
-    src_title: the source.txt entry they come from, when they're not new."""
-    changed = []
-    head = head_for(version)
-    src_lines = [l for l in src_lines if l.strip()]
-    if src_lines:
-        blocks = source_blocks(read(SOURCE_TXT)) if os.path.isfile(SOURCE_TXT) else []
-        cur = next((b for b in blocks if b[0] == src_title), None) if src_title is not None else \
-            blocks[0] if blocks and names_release(blocks[0][0], version) and same_notes(blocks[0][1], src_lines) else None
-        if cur and cur[0]:
-            head = cur[0]
-        underlined = cur and re.match(r"\n*.+\n=+[ \t]*(\n|$)", cur[2])
-        if not out and not (underlined and same_notes(cur[1], src_lines)):
-            changed.append(put_source(cur[0], head, src_lines) if cur else
-                           put_entry(SOURCE_TXT, SOURCE_TXT, head, src_lines))
-    body = list(other_lines)
-    if src_lines:
-        body += ([""] if body else []) + [SOURCE] + src_lines
-    if dev_lines:
-        body += ([""] if body else []) + [DEVICE] + [l for l in dev_lines if l.strip()]
-    if body:
-        src = os.path.join(REPO, "changelogs", device + ".txt")
-        changed.append(put_entry(src, os.path.join(out, device + "-changelog.txt") if out else src, head, body))
-    return changed
+def write_changelog(device, version, dev_lines, out=None, again=False):
+    """Puts this release in changelogs/<device>.txt, which the Updater shows: the phone's own changes,
+    under source.txt's title for this version. again: this build is in there already."""
+    path = os.path.join(REPO, "changelogs", device + ".txt")
+    src = release_source(version)
+    head = src[0] if src and src[0] != changelog.NO_TITLE else head_for(version)
+    there = [t for t, _ in entries(read(path))] if os.path.isfile(path) else []
+    if again and there:
+        head = there[0]
+    elif head in there:
+        head = head_for(version)
+    body = [DEVICE] + ([l for l in dev_lines if l.strip()] or [tgpost.NOTHING_OWN])
+    return put_entry(path, os.path.join(out, device + "-changelog.txt") if out else path, head, body)
 
 
 INSTRUCTIONS = """# Install Alch3myOS {version} on the {model} ({device})
@@ -945,9 +780,10 @@ def standard_instructions(device, version, rom, boot=None, conf=None, rom_path=N
                 if "vendor_kernel_boot.img" in imgs else "")
     if (_imgs_mode(imgs_mode) or "zip") == "extract":
         named = ["**%s**" % i for i in imgs]
-        imgs_step = "Download %s from the release folder into one folder" % (
-            ", ".join(named[:-1]) + " and " + named[-1] if len(named) > 1 else named[0])
-        boot_dl = " and the .img files next to it"
+        imgs_step = "Download %s into one folder (the IMGs button on the [Downloads page](%s/downloads.html#%s) has them)" % (
+            ", ".join(named[:-1]) + " and " + named[-1] if len(named) > 1 else named[0],
+            ((conf or {}).get("WEBSITE") or "https://alch3myos.github.io").rstrip("/"), device)
+        boot_dl = ""
     else:
         imgs_step = "Unzip **%s**" % (boot or "the IMGs zip")
         boot_dl = (" and **%s**" % boot) if boot else " and the IMGs zip"
@@ -1048,28 +884,15 @@ def is_device_side(proj):
 
 
 def make_notes(src, device, days, target_dir=None):
-    """The changelog from the last `days` days of commits: (text, [(repo, commits)])."""
+    """This phone's changes from the last `days` days of commits: (lines, [(repo, commits)])."""
     others = [os.path.splitext(f)[0] for v in ("gapps", "vanilla")
               for f in (os.listdir(os.path.join(REPO, "builds", v))
                         if os.path.isdir(os.path.join(REPO, "builds", v)) else [])]
     repos = git_changelog(src, device, time.time() - days * 86400, target_dir, others)
-    conf = load_conf(os.path.join(HERE, "release.conf"))
-    groups = {"Source changes:": [], "Device changes:": []}
-    seen = set()
-    for proj, commits in repos:
-        device_side = is_device_side(proj)
-        if not device_side and not is_core_source_repo(proj, conf):
-            continue
-        side = groups["Device changes:" if device_side else "Source changes:"]
-        for _, s in commits:
-            if s.lower() not in seen:
-                seen.add(s.lower())
-                side.append("• " + s)
-    groups = {k: clean_changelog_lines(v) for k, v in groups.items()}
-    text = "\n\n".join("%s\n%s" % (head, "\n".join(b)) for head, b in groups.items() if b)
-    print(" changelog: %d source and %d device changes from the last %d days, in %d repos" % (
-        len(groups["Source changes:"]), len(groups["Device changes:"]), days, len(repos)))
-    return text, repos
+    lines = clean_lines("• " + s for proj, commits in repos if is_device_side(proj) for _, s in commits)
+    print(" changelog: %d change%s for this phone from the last %d days" % (
+        len(lines), "" if len(lines) == 1 else "s", days))
+    return lines, repos
 
 
 def post_card(device, entry, src_l, dev_l, info=None, key=None, repost=False):
@@ -1202,13 +1025,6 @@ def ota_remote():
     return "upstream"
 
 
-def is_lead(conf):
-    """The project leads are the ones who can push to Alch3myOS/OTA. Asked once per run."""
-    if "lead" not in GITHUB:
-        GITHUB["lead"] = can_push_ota(conf, quiet=True)[0]
-    return GITHUB["lead"]
-
-
 def can_push_ota(conf, quiet=False):
     """(ok, why): can this machine push to Alch3myOS/OTA's release branch? quiet: never ask for a login."""
     branch = conf.get("OTA_BRANCH", "17")
@@ -1335,7 +1151,7 @@ def _pr_text(conf, devices, version):
     return title, "\n".join(lines) + "\n"
 
 
-def sync_fork_and_push_pr(ota_dir, device=None, version=None, auto_open=None, devices=None):
+def sync_fork_and_push_pr(ota_dir, device=None, version=None, auto_open=None, devices=None, title=None):
     """Releases the committed OTA update: pushed straight to Alch3myOS/OTA when this machine may,
     else pushed to a branch on your fork and opened as a pull request (gh). auto_open: open it
     without asking (None: ask when someone is there)."""
@@ -1383,13 +1199,14 @@ def sync_fork_and_push_pr(ota_dir, device=None, version=None, auto_open=None, de
         if r.returncode == 0 and r.stdout.strip().startswith("http"):
             print("[OK]   Updated your open pull request: %s" % r.stdout.strip())
             return 0
-        title, body = _pr_text(conf, devices, version)
+        named, body = _pr_text(conf, devices, version)
+        title = title or named
         r = subprocess.run(["gh", "pr", "create", "--repo", UPSTREAM_OTA_REPO, "--base", conf.get("OTA_BRANCH", "17"),
                             "--head", "%s:%s" % (gh_user, branch_name), "--title", title, "--body", body],
                            capture_output=True, text=True)
         if r.returncode == 0:
             print("[OK]   Pull request opened: %s" % (r.stdout.strip().splitlines() or [""])[-1])
-            print("       It's live once Pyrtle93 or Libra420T merges it; Telegram posts it then.")
+            print("       It's live once Pyrtle93 or Libra420T merges it%s." % ("" if title != named else "; Telegram posts it then"))
             return 0
         print("[WARN] gh couldn't open it: %s" % ((r.stderr.strip().splitlines() or ["?"])[-1]))
     print_pr_walkthrough(fork_user=gh_user, branch_name=branch_name, device=device)
@@ -1402,19 +1219,19 @@ def main(argv):
     ap.add_argument("--device"); ap.add_argument("--variant", default="gapps", choices=["gapps", "vanilla"])
     ap.add_argument("--url"); ap.add_argument("--upload", action="store_true")
     ap.add_argument("--extra", action="append", default=[], help="also upload this file next to the zip")
-    ap.add_argument("--boot-zip", help="the boot images zip: uploaded too, and linked in the JSON")
+    ap.add_argument("--boot-zip", "--imgs", help="the boot images zip: uploaded too, and linked in the JSON")
     ap.add_argument("--where", "--sf-path", dest="where", help="the folder on the upload host (default from your settings)")
     ap.add_argument("--boot-url", help="the boot images zip's link, when you uploaded it yourself")
     ap.add_argument("--imgs-mode", choices=IMGS_MODES,
                     help="how --boot-zip goes up: zip (default), extract (each .img), both (IMGS_UPLOAD_MODE)")
+    ap.add_argument("--imgs-folder", help="the folder separate .img files go in, inside the phone's (default "
+                    "IMGS_FOLDER in release.conf; \"\" = next to the ROM)")
     ap.add_argument("--reupload", action="store_true", help="upload again even if this build already went up")
     ap.add_argument("--repost", action="store_true", help="post to Telegram again even if this build was posted")
     ap.add_argument("--post", action="store_true", help="post the release to Telegram")
-    ap.add_argument("--changelog", help="notes; a file with Source changes:/Device changes: sections is split")
+    ap.add_argument("--changelog", help="this phone's changes, from a file")
     ap.add_argument("--changelog-text")
     ap.add_argument("--device-notes", help="this phone's own changes")
-    ap.add_argument("--source-notes", help=argparse.SUPPRESS)
-    ap.add_argument("--source-title", help=argparse.SUPPRESS)
     ap.add_argument("--instructions", help="install instructions (Markdown): instructions/<device>.md")
     ap.add_argument("--keep", type=int, default=1)
     ap.add_argument("--conf", default=os.path.join(HERE, "release.conf"))
@@ -1477,6 +1294,7 @@ def main(argv):
                    % hosts.remote(conf, device))
     key = release_key(info)
     imgs_mode = resolve_imgs_upload_choice(a, conf, device) if a.boot_zip else "zip"
+    imgs_sub = hosts.imgs_folder(conf, device, version, a.imgs_folder)
     if a.upload:
         host = hosts.host_of(conf, device)
         boot_files, imgs_tmp = prepare_boot_zip_artifacts(a.boot_zip, imgs_mode)
@@ -1490,15 +1308,7 @@ def main(argv):
                 files.append(os.path.join(tmp, "README.md"))
             elif host == "sourceforge":
                 files = _alch3my_exclude_sf_readme(files)
-            plan = {"host": host, "folder": folder, "files": sorted(os.path.basename(x) for x in files)}
-            done = load_checkpoint(key).get("uploaded") or {}
-            if host != "manual" and not a.reupload and all(done.get(k) == v for k, v in plan.items()):
-                print(" %s✔ Already uploaded on %s: %s (--reupload sends them again)%s" % (
-                    C["g"], done.get("at", "?"), ", ".join(plan["files"]), C["0"]))
-            else:
-                hosts.upload(conf, device, folder, files)
-                if host != "manual":
-                    mark_checkpoint(key, "uploaded", dict(plan, at=time.strftime("%Y-%m-%d %H:%M")))
+            upload_files(conf, device, folder, files, imgs_sub, key, a.reupload)
         except hosts.HostError as e:
             raise Fail(str(e))
         finally:
@@ -1523,7 +1333,7 @@ def main(argv):
             recovery = a.boot_url
         elif a.boot_zip:
             try:
-                recovery = imgs_link(conf, device, version, folder, a.boot_zip, imgs_mode, planned=bool(a.out))
+                recovery = imgs_link(conf, device, version, folder, a.boot_zip, imgs_mode, planned=bool(a.out), sub=imgs_sub)
             except hosts.HostError as e:
                 print(" %sNo link for the boot images: %s%s" % (C["y"], e, C["0"]))
                 recovery = ""
@@ -1550,36 +1360,28 @@ def main(argv):
     print(" wrote %s" % show(jpath))
     changed = [jpath]
 
-    text = strip_user_source_changelog(a.changelog_text or (read(a.changelog) if a.changelog else ""))
-    if not (a.source_notes or a.device_notes) and a.git_changelog:
+    given = a.changelog_text or (read(a.changelog) if a.changelog else "")
+    dev_l = device_part(read(a.device_notes)) if a.device_notes else device_part(given)
+    if a.git_changelog and not a.device_notes:
         days = a.days or int(conf.get("CHANGELOG_DAYS") or 4)
         made, repos = make_notes(a.git_changelog, device, days, a.target_dir)
-        made_src = split_notes(made)[0]
-        text = made if not text.strip() else \
-            text.strip() + ("\n\n%s\n%s" % (SOURCE, "\n".join(made_src)) if made_src else "")
+        dev_l = dev_l or made
         if a.out:
             full = os.path.join(a.out, device + "-git-changelog.txt")
             with open(full, "w", encoding="utf-8") as f:
                 for proj, commits in repos:
                     f.write("%s\n%s\n" % (proj, "".join("  %s %s\n" % c for c in commits)))
             print(" wrote %s" % full)
-    src_l, dev_l, other_l = split_notes(text)
-    if a.source_notes:
-        src_l = [l for l in bullets(read(a.source_notes)) if l.strip() and l.strip() != SOURCE]
-    if a.device_notes:
-        dev_l = [l for l in bullets(read(a.device_notes)) if l.strip() and l.strip() != DEVICE]
-    src_l, dev_l = clean_changelog_lines(src_l), clean_changelog_lines(dev_l)
     if a.out:
         notes = os.path.join(a.out, device + "-notes.txt")
         with open(notes, "w", encoding="utf-8") as f:
-            f.write(text.strip() + "\n" if text.strip() else "")
+            f.write("\n".join([DEVICE] + dev_l) + "\n" if dev_l else "")
         print(" wrote %s" % notes)
-    if src_l or dev_l or other_l:
-        for pth in write_changelogs(device, version, src_l, dev_l, other_l, a.out, a.source_title):
-            changed.append(pth)
-            print(" wrote %s" % show(pth))
-    else:
-        print(" NOTE: no changelog this time; changelogs/%s.txt unchanged" % device)
+    src = release_source(version)
+    src_l = src[1] if src else []
+    changed.append(write_changelog(device, version, dev_l, a.out,
+                                   again=bool(old) and old[0].get("filename") == info["filename"]))
+    print(" wrote %s" % show(changed[-1]))
 
     if a.instructions and not a.out:
         ip = os.path.join(REPO, "instructions", device + ".md")
@@ -1596,7 +1398,8 @@ def main(argv):
     if a.commit or a.push:
         rel = sorted(set(os.path.relpath(p, REPO) for p in changed))
         steps = [(["git", "-C", REPO, "add"] + rel, None),
-                 (["git", "-C", REPO, "commit", "-q", "-m", release_title(conf, [device], version)], "Committed")]
+                 (["git", "-C", REPO, "commit", "-q", "-m", release_title(conf, [device], version),
+                   "-m", "Source changelog: %s" % (src[0] if src else "none")], "Committed")]
         for cmd, done in steps:
             if done == "Committed" and subprocess.run(["git", "-C", REPO, "diff", "--cached", "--quiet"]).returncode == 0:
                 print(" %s✔ Nothing new to commit: the OTA repo already has this%s" % (C["g"], C["0"]))
@@ -1651,30 +1454,34 @@ GUIDES = {
     2. lunch <your phone's target>      (e.g. lunch alch3my_grizzly-bp2a-user)
     3. m bacon                          (the zip lands in out/target/product/<phone>/)
     4. upload""",
-    "action": """What this run does:
-  Release it          upload the files, update what phones see in the Updater, push. The usual one.
-  Upload files only   just put the files online (e.g. a test build); phones aren't told.
-  OTA update only     the files are already online; just tell the phones (you'll give the links).
-  Dry run             shows every step and the JSON it would publish, changes nothing. Good first try.""",
+    "screen": """Everything is filled in already. Look it over, then:
+  Enter   releases it: uploads the files, updates the Updater and the website, pushes
+  1-8     changes that line; you come back here afterwards
+  t       sends it to your tester group first, with a poll. Later: upload --public
+  u       only uploads the files; phones aren't told
+  o       the files are online already: only tells the phones
+  d       dry run: shows every step and what phones would get, changes nothing. Good first try.
+  q       stops; nothing has changed
+  A ✗ shows what isn't ready yet. Press Enter and it offers to fix it, or says how.""",
     "what": """What goes online:
-  ROM zip         what people flash and what the Updater downloads.
-  IMGs            boot, init_boot, vendor_boot, dtbo, vendor_kernel_boot, taken out of the ROM zip
-                  itself (so they're the release-signed ones), zipped as <phone>-imgs.zip. People
-                  need them to flash from stock, and to root (patch init_boot.img).
-  Both            the usual choice for a release.
-  Then how the IMGs go up (IMGS_UPLOAD_MODE in release.conf, else asked): one zip, the separate
-  .img files, or both.""",
+  ROM             what people flash and what the Updater downloads.
+  Boot images     boot, init_boot, vendor_boot, dtbo, vendor_kernel_boot, taken out of the ROM zip
+                  itself (so they're the release-signed ones). People need them to flash from
+                  stock, and to root (patch init_boot.img).
+  Each on its own: they get a folder inside the phone's, and the Updater's IMGs button opens it.
+  One zip: <phone>-imgs.zip, and the button downloads it.
+  It starts with what the phone's last release had. For good: IMGS_UPLOAD_MODE in tools/release.conf""",
     "imgs": """How the IMGs go up:
   One zip               <phone>-imgs.zip: one download; the Updater's IMGs button links it.
-  Separate .img files   each image its own download (on SourceForge the IMGs button opens the folder;
-                        on Google Drive and the like there's no IMGs button).
+  Separate .img files   each image its own download, in a folder of their own (on SourceForge the
+                        IMGs button opens it; on Google Drive and the like there's no IMGs button).
   Both                  the zip and the files.
   Set it for good in tools/release.conf: IMGS_UPLOAD_MODE=zip | extract | both (or _<phone>).""",
-    "instructions": """The flashing steps people see on the website (install.html?device=<phone>) and next to
-  the files on SourceForge.
-  Standard          written for this phone and its stock build: clean install + updating.
-  Keep the published ones   what instructions/<phone>.md says now.
-  Edit them         opens them in your editor (nano unless EDITOR says otherwise); plain Markdown.""",
+    "instructions": """The flashing steps people see on the website (install.html?device=<phone>).
+  Standard            written for this phone, this build and how its boot images go up.
+  The published ones  what instructions/<phone>.md says now, with this build's file name in it.
+                      It starts there when someone changed them by hand.
+  Edit them           opens them in your editor (nano unless EDITOR says otherwise); plain Markdown.""",
     "links": """The buttons under the update in the phone's Updater (empty ones aren't shown):
   Telegram group, Forum / XDA thread, Donations.
   e) edit, then for each: Enter keeps it, a link changes it, - removes it.
@@ -1683,6 +1490,8 @@ GUIDES = {
     "where": """Where each phone's files go, from your setup. The folder tree shows what lands where.
   Enter   it's right
   f       another folder, just this time ({device} and {version} get filled in)
+  i       the folder the separate .img files get inside it, just this time (- for none). It's made
+          for you. For good: IMGS_FOLDER in tools/release.conf
   h       another place for this phone (SourceForge, Google Drive..., your server, by hand)
   c       check the login and make the folder now, before the upload
   Change it for good: upload --setup""",
@@ -1710,24 +1519,30 @@ GUIDES = {
     "manual": """By hand: upload the files anywhere you like (a browser upload is fine). upload makes them
   (the ROM zip, and the boot images zip next to it in out/), then asks for each one's link.
   Use a link that downloads the file itself, so the phone's Updater can fetch it.""",
-    "source": """Source changes: what changed for EVERY phone this release.
-  They come from changelogs/source.txt on GitHub when it has this release: its newest entry, a few
-  days old at most (CHANGELOG_DAYS). The title is a date, and the version if you like, underlined
-  with = signs:
-    December 27, 2026 - Alch3myOS 1.1
-    =================================
-    • One change per line, short and in plain words
-  Nothing there yet? Then they're made from the commits to the core repos (SOURCE_CHANGELOG_REPOS in
-  tools/release.conf: frameworks, Settings, ArcaniumUI...) and written there with the release.
-  Enter  use them      r  remake from recent commits      n  none
-  p  use what source.txt has (when it's older)            e  edit (project leads: it's for every phone)""",
-    "device": """Device changes: only this phone's (device tree, kernel, vendor blobs).
-  The Updater shows them under the source changes; the website's Device changelog shows them.
-  Enter  use them      r  remake from recent commits      e  edit      n  none""",
-    "push": """Pushing sends the OTA update to GitHub (Alch3myOS/OTA): phones see it in the Updater within
-  minutes, and the website's Downloads and changelogs update. No push access? It goes to a
-  pull request from your fork instead, live once a lead merges it. Say no to only commit it
-  here (later: upload --pr).""",
+    "device": """What's new: only this phone's own changes (device tree, kernel, vendor blobs). It's what
+  its Updater and the website's Device changelog show.
+  Enter  use them      e  edit      r  make them again from recent commits      n  none
+  What changed for every phone isn't written here: it comes from changelogs/source.txt, which only
+  the project leads write. upload shows it in the Telegram post by itself and never changes it.""",
+    "testers": """Testers first: the people who try your build before everyone gets it.
+  upload --testers (or t on the screen) puts the build in a testing folder. The Updater, the website
+  and the channel don't change. Then, whichever you picked:
+    I send it to them   no bot needed. It writes the message, and a link that opens Telegram with it
+                        filled in. Works for any chat, Discord and WhatsApp too.
+    My bot posts it     in your tester group, with a poll. A bot is yours alone: @BotFather > /newbot
+                        > copy the token. Then a link adds it to your group with one tap.
+  They're happy? upload --public shows the votes, moves the files out of the testing folder and
+  releases that same build. Nothing is uploaded twice.
+  Another way later: upload --setup.
+  The testing folder isn't linked anywhere, but someone who looks through your files can find it.""",
+    "undo": """Pull a release back:
+  The phone's Updater, its changelog and the website go back to the build before it, and the Telegram
+  post says it was pulled back. The ROM moves to a pulled-back folder, so old links stop working.
+  Phones that installed it already stay on it (an Updater never goes back) and get your next build.
+  Run upload undo again to put the release back.""",
+    "add": """A new phone, of any brand: its codename (what `lunch alch3my_<codename>` uses), its name as people
+  know it, and who maintains it. Then the Updater, the website and the changelog are ready for its
+  first release. Get its repos with: getphone <codename>""",
     "gitpush": """Releases reach GitHub one of two ways:
   Push access (the project leads): upload pushes to Alch3myOS/OTA itself.
   Everyone else: upload opens a pull request from your fork, and it's live once a lead merges it.
@@ -1752,8 +1567,6 @@ GUIDES = {
   login works                         the upload can't fail halfway on a bad login
   can push to GitHub                  the release reaches phones
   A ✗ shows how to fix it, and offers to fix it now where it can.""",
-    "go": """Last look: what gets uploaded where, which OTA files change, and whether it pushes and posts.
-  Enter (or y) does it all, phone by phone. n stops; nothing has changed yet.""",
     "phones": """The codenames you release (grizzly, kodiak, tokay...), space between. Their files can each go
   to a different place in the next step.""",
 }
@@ -1790,6 +1603,16 @@ def ask(prompt, default=""):
             guide()
             continue
         return ans or default
+
+
+def forget_keys():
+    """Drops what was typed before now, so an extra Enter never answers a question that wasn't there yet."""
+    if sys.stdin.isatty():
+        try:
+            import termios
+            termios.tcflush(sys.stdin, termios.TCIFLUSH)
+        except (ImportError, OSError, ValueError):
+            pass
 
 
 def yes(prompt, default=True):
@@ -1913,50 +1736,38 @@ def show_lines(lines, limit=10):
         print("   %s... and %d more%s" % (C["d"], len(lines) - limit, C["0"]))
 
 
-def notes_step(title, sub, path, lines, remake, days, note="", editable=True, published=None, kept=False):
-    """One changelog part: shows it, lets you use, remake, edit or drop it. Returns (the file or None,
-    whether it's still the published entry). published: the (title, lines) p goes back to; kept: it
-    starts from that one."""
-    def save(ls):
-        with open(path, "w", encoding="utf-8") as f:
-            f.write("\n".join(ls).strip() + "\n" if ls else "")
-    save(lines)
-    topic("source" if title.startswith("Source") else "device")
+def notes_step(model, path, remake, days):
+    """The phone's own changes: see them, make them again, edit or drop them."""
+    topic("device")
     while True:
-        ls = [l for l in (read(path).splitlines() if os.path.isfile(path) else []) if l.strip()]
-        n = sum(1 for l in ls if l.lstrip().startswith(("•", "-", "*")))
-        print("\n %s%s%s  %s(%s, %d change%s)%s" % (C["b"], title, C["0"], C["d"], sub, n, "" if n == 1 else "s", C["0"]))
-        if note:
-            print("   %s%s%s" % (C["g"], note, C["0"]))
-        show_lines(ls) if ls else print("   %s(none)%s" % (C["d"], C["0"]))
-        back = published and not kept
-        if back:
-            print("   %schangelogs/source.txt has %d change%s from %s%s" % (
-                C["d"], len(published[1]), "" if len(published[1]) == 1 else "s", published[0] or "before", C["0"]))
-        a = ask("Enter) use %s   r) remake from the last %d days%s%s   n) none   ?) help  >"
-                % ("them" if ls else "nothing", days, "   p) use source.txt's" if back else "",
-                   "   e) edit" if editable else "")).lower()
-        if a == "e" and editable:
+        ls = device_part(read(path)) if os.path.isfile(path) else []
+        print("\n %sWhat's new for the %s%s  %s(%d change%s; this is what its Updater shows)%s" % (
+            C["b"], model, C["0"], C["d"], len(ls), "" if len(ls) == 1 else "s", C["0"]))
+        show_lines(ls, 30) if ls else print("   %s(nothing just for this phone)%s" % (C["d"], C["0"]))
+        a = ask("Enter) use %s   e) edit   r) again from the last %d days   n) none   ?) help  >" % (
+            "them" if ls else "that", days)).lower()
+        if a == "e":
+            if not ls:
+                write_lines(path, [])
             edit(path)
-            note = ""
-            continue
-        if a == "p" and back:
-            save(published[1])
-            note, kept = "✔ from changelogs/source.txt (%s)" % (published[0] or "no title"), True
-            continue
-        if a == "r":
+        elif a == "r":
             made = remake()
-            if not made:
-                print("   %sNo commits from the last %d days.%s" % (C["y"], days, C["0"]))
-                continue
-            save(made)
-            note, kept = "", False
-            continue
-        if a not in ("", "n"):
-            print("   %s%s%s" % (C["y"], "Only the project leads can edit these: they're the same for every phone."
-                                 if a == "e" else "Pick one of the letters above, or press Enter.", C["0"]))
-            continue
-        return (path if ls and a != "n" else None), kept
+            if made:
+                write_lines(path, made)
+            else:
+                print("   %sNo commits just for this phone in the last %d days.%s" % (C["y"], days, C["0"]))
+        elif a == "n":
+            write_lines(path, [])
+            return
+        elif a == "":
+            return
+        else:
+            print("   %sPick one of the letters above, or press Enter.%s" % (C["y"], C["0"]))
+
+
+def write_lines(path, lines):
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines).strip() + "\n" if lines else "")
 
 
 def links_step(conf, devices):
@@ -2046,6 +1857,7 @@ def setup_host(conf, device, devs):
                 save_local("SF_USER", user)
             keys = sorted(glob.glob(os.path.expanduser("~/.ssh/id_*.pub")))
             if not keys and yes("You have no SSH key yet. Make one now?"):
+                os.makedirs(os.path.expanduser("~/.ssh"), mode=0o700, exist_ok=True)
                 subprocess.call(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", os.path.expanduser("~/.ssh/id_ed25519")])
                 keys = sorted(glob.glob(os.path.expanduser("~/.ssh/id_*.pub")))
             if keys:
@@ -2094,14 +1906,14 @@ def setup_host(conf, device, devs):
             return ok
 
 
-def find_chats(token):
-    """The chats the bot has seen lately (getUpdates): [(id, title)]."""
+def find_chats(token, only=()):
+    """The chats the bot has seen lately (getUpdates): [(id, title)]. only: just these types."""
     r = tgpost.Tg(token).call("getUpdates", {"allowed_updates": ["message", "channel_post", "my_chat_member"]})
     seen = {}
     for u in r.get("result") if isinstance(r.get("result"), list) else []:
         for k in ("message", "channel_post", "my_chat_member", "edited_message", "edited_channel_post"):
             ch = (u.get(k) or {}).get("chat")
-            if ch:
+            if ch and (not only or ch.get("type") in only):
                 seen[str(ch["id"])] = ch.get("title") or ch.get("username") or ch.get("first_name") or ch.get("type")
     return list(seen.items())
 
@@ -2122,6 +1934,78 @@ def ask_chat(token, prompt, cur):
             return found[c][0]
 
 
+def ask_token(tconf):
+    """Your bot's token, checked and saved. "" when you gave none."""
+    while True:
+        tok = ask("Bot token%s:" % keep(tconf.get("TG_TOKEN"), True), tconf.get("TG_TOKEN", ""))
+        if not tok:
+            return ""
+        me = tgpost.Tg(tok).call("getMe", {})
+        if tick(me.get("ok"), "the bot is @%s" % (me.get("result") or {}).get("username", "?"),
+                "that token doesn't work (%s): copy the whole line @BotFather gave you, like 123456:ABC-..."
+                % me.get("description")):
+            save_local("TELEGRAM_BOT_TOKEN", tok)
+            os.chmod(LOCAL_CONF, 0o600)
+            return tok
+
+
+def find_group(token):
+    """A group for your bot: one it's in already, or one you add it to with a tap. Returns its ID, or ""."""
+    import select
+    kinds = ("group", "supergroup")
+    known = find_chats(token, kinds)
+    if known:
+        c = pick("Your tester group", [(title, cid) for cid, title in known] + [("Another one", "")])
+        if c < len(known):
+            return known[c][0]
+    me = (tgpost.Tg(token).call("getMe", {}).get("result") or {}).get("username", "")
+    print("\n   Open this link, pick your tester group and tap Add:\n     %shttps://t.me/%s?startgroup=testers%s\n"
+          "   %sWaiting for it. Or type the group's @name or its ID (-100...). Enter stops.%s" % (
+              C["b"], me, C["0"], C["d"], C["0"]))
+    for _ in range(100):
+        new = [g for g in find_chats(token, kinds) if g not in known]
+        if new:
+            return new[0][0]
+        if select.select([sys.stdin], [], [], float(os.environ.get("FIND_WAIT") or 3))[0]:
+            return ask("")
+    print("   %sNot found. Run it again once the bot is in the group.%s" % (C["y"], C["0"]))
+    return ""
+
+
+def ask_testers(tconf):
+    """How your testers get a build: the ID of the group your bot posts to, tgpost.SELF, or "" when
+    that wasn't decided."""
+    topic("testers")
+    tok, cur = tconf.get("TG_TOKEN"), tconf.get("TG_TESTERS_CHAT_ID")
+    print("\n %sYour testers%s  %s(asked once; change it with upload --setup)%s" % (C["b"], C["0"], C["d"], C["0"]))
+    c = pick("How do they get a build?", [
+        ("I send it to them", "no bot needed: upload writes the message, for any chat"),
+        ("My bot posts it", "in your group, with a poll that upload reads" + ("" if tok else "; making a bot takes a minute"))],
+        2 if tok and cur != tgpost.SELF else 1)
+    if c == 0:
+        chat = tgpost.SELF
+    else:
+        if not tok:
+            print("   In Telegram, talk to @BotFather, send /newbot, and copy the token it gives you.")
+            tok = ask_token(tconf)
+        chat = find_group(tok) if tok else ""
+        if chat:
+            r = tgpost.Tg(tok).call("getChat", {"chat_id": chat})
+            found = r.get("result") or {}
+            public = set(tgpost.targets_for(tconf, "")) | {tgpost.simple_conf(
+                os.path.join(HERE, "release.conf")).get("TELEGRAM_CHAT_ID", "")}
+            if {str(found.get("id")), "@" + (found.get("username") or "").lower()} & {c.lower() for c in public if c}:
+                tick(False, "", "that's where releases go: your testers need a group of their own")
+                chat = ""
+            elif not tick(r.get("ok"), "Your bot posts in %s" % (found.get("title") or chat),
+                          "the bot can't see %s (%s)" % (chat, r.get("description"))):
+                chat = ""
+    if chat:
+        save_local("TELEGRAM_TESTERS_CHAT_ID", chat)
+        os.chmod(LOCAL_CONF, 0o600)
+    return chat
+
+
 def setup_telegram(conf, devs):
     """Bot token, release chats and a test chat, each checked. Returns True when posting can work."""
     tconf = tgpost.settings()
@@ -2132,16 +2016,9 @@ def setup_telegram(conf, devs):
           "      project's bot? Ask for its token instead.)\n"
           "   2. Add the bot to the release channel as an admin that can post (and edit, to pin).\n"
           "   3. For test posts, make a private group with just you and the bot.")
-    while True:
-        tok = ask("Bot token%s:" % keep(tconf.get("TG_TOKEN"), True), tconf.get("TG_TOKEN", ""))
-        if not tok:
-            return False
-        me = tgpost.Tg(tok).call("getMe", {})
-        if tick(me.get("ok"), "the bot is @%s" % (me.get("result") or {}).get("username", "?"),
-                "that token doesn't work (%s): copy the whole line @BotFather gave you, like 123456:ABC-..."
-                % me.get("description")):
-            break
-    save_local("TELEGRAM_BOT_TOKEN", tok)
+    tok = ask_token(tconf)
+    if not tok:
+        return False
     official = tgpost.simple_conf(os.path.join(HERE, "release.conf")).get("TELEGRAM_CHAT_ID", "")
     if official:
         print("   %sThe project's channel is %s (from tools/release.conf); add your own chats with commas.%s"
@@ -2212,11 +2089,14 @@ def setup():
     print("\n %s4. Telegram%s" % (C["b"], C["0"]))
     if github_posts(conf):
         print("   %sGitHub posts every release to the project's channel when it lands, so you need no "
-              "bot token.\n   A bot of your own is only for trying the post in a test group (upload test).%s"
-              % (C["d"], C["0"]))
+              "bot token.\n   A bot of your own is only for trying the post (upload test).%s" % (C["d"], C["0"]))
         tg_ok = yes("Set up a bot for test posts?", False) and setup_telegram(conf, devs)
     else:
         tg_ok = yes("Post your releases to Telegram?") and setup_telegram(conf, devs)
+    group = tgpost.settings().get("TG_TESTERS_CHAT_ID")
+    if group and yes("Your testers: %s. Change that?" % ("you send them the build" if group == tgpost.SELF else
+                                                         "your bot posts in " + group), False):
+        ask_testers(tgpost.settings())
 
     conf = load_conf(os.path.join(HERE, "release.conf"))
     print("\n %sAll set%s" % (C["b"] + C["g"], C["0"]))
@@ -2235,8 +2115,8 @@ def setup():
 def manual_links(P, d, boot_zip, uploading):
     """A phone uploaded by hand: its files' links, asked for once they're up. Returns publish args."""
     rom = os.path.basename(P["rom"])
-    same = next((e for e in P["old"] if e.get("filename") == rom), {})
-    if uploading:
+    same = P.get("links") or next((e for e in P["old"] if e.get("filename") == rom), {})
+    if uploading and not P.get("links"):
         print(" Upload these where you like, then paste each one's download link:")
         print("   %s" % P["rom"])
         if boot_zip:
@@ -2248,20 +2128,485 @@ def manual_links(P, d, boot_zip, uploading):
         print("   a link starts with https://")
     args = ["--url", url]
     if boot_zip or same.get("recovery"):
-        b = ask("Link to %s%s (Enter: none):" % (os.path.basename(boot_zip) if boot_zip else "the boot images",
-                                                 keep(same.get("recovery"))), same.get("recovery", ""))
+        b = ask("Link to %s%s:" % (os.path.basename(boot_zip) if boot_zip else "the boot images",
+                                   keep(same.get("recovery")) or " (Enter: none)"), same.get("recovery", ""))
         if b.startswith("http"):
             args += ["--boot-url", b]
     return args
 
 
-def menu(argv):
-    print("\n %s⚗  Alch3myOS release%s" % (C["b"] + C["m"], C["0"]))
-    print("   %sType ? at any question for a walkthrough of that step.%s" % (C["d"], C["0"]))
+# ---- A release, planned: what `upload` shows on its screen and what every way to release uses ----
+
+FILES = [("ROM + boot images, each on its own", ("ROM zip", "IMGs"), "extract"),
+         ("ROM + one zip with the boot images", ("ROM zip", "IMGs"), "zip"),
+         ("ROM + boot images, both ways", ("ROM zip", "IMGs"), "both"),
+         ("Just the ROM", ("ROM zip",), "zip"),
+         ("Just the boot images", ("IMGs",), "extract")]
+
+
+def files_for(conf, d, P):
+    """Which of FILES this phone gets: what release.conf says, else the same as its last release."""
+    if not P["boot_imgs"]:
+        return 3
+    mode = imgs_mode_setting(conf, d)
+    if not mode:
+        last = next((e.get("recovery") for e in P["old"] if e.get("recovery")), "")
+        pages = hosts.host_of(conf, d) in ("sourceforge", "server")
+        mode = "zip" if not pages or last.endswith((".zip", "/download")) else "extract"
+    return {"extract": 0, "zip": 1, "both": 2}[mode]
+
+
+def set_files(conf, d, P, n):
+    P["files"], P["what"], P["imgs_mode"] = n, FILES[n][1], FILES[n][2]
+    P["boot_name"] = boot_zip_name(conf, d, P["version"], P["rom"])
+    if "IMGs" not in P["what"]:
+        same = next((e for e in P["old"] if e.get("filename") == os.path.basename(P["rom"])), {})
+        link = same.get("recovery") or ""
+        P["boot_name"] = link.rstrip("/").split("/")[-2] if link.endswith("/download") else None
+
+
+def set_where(conf, d, P, tpl=None, imgs_tpl=None):
+    """The folder on the phone's host, and the names its files go up as."""
+    P["host"] = hosts.host_of(conf, d)
+    P["folder"] = hosts.where(conf, d, P["version"], tpl)
+    P["imgs_sub"] = hosts.imgs_folder(conf, d, P["version"], imgs_tpl)
+    P["upload_names"] = ([os.path.basename(P["rom"])] if "ROM zip" in P["what"] else []) + \
+        (imgs_names(P["boot_name"], P["boot_imgs"], P["imgs_mode"]) if "IMGs" in P["what"] else [])
+
+
+STEPS = ("Standard, written for this build", "The published ones, with this build's file name", "Edited", "The website's stay as they are")
+ROM_NAME = r"[A-Za-z0-9]+-\d+\.\d+(?:\.\d+)?-%s-[A-Za-z0-9]+-\d{8}(?:-\d{4,6})?\.zip"
+
+
+def with_this_build(text, d, version, rom):
+    """Published flashing steps, with this build's version and ROM file name in them."""
+    text = re.sub(ROM_NAME % re.escape(d), os.path.basename(rom), text)
+    return re.sub(r"(?m)^(# Install Alch3myOS )\S+", r"\g<1>" + version, text, count=1)
+
+
+def bare_steps(text):
+    """Flashing steps without what differs from build to build, and without the wording that
+    earlier versions of standard_instructions() had."""
+    for a, b in ((r"(?m)^2\. (Be on the stock build this ROM is based on: |Your phone can be on stock |"
+                  r"Be on the official firmware this ROM is based on\.).*$", "2."),
+                 (" and the .img files next to it", ""), (r"from the release folder into one folder", "into one folder"),
+                 (r"into one folder \(the IMGs button on the \[Downloads page\]\([^)]*\) has them\)", "into one folder"),
+                 (r"\s+", " ")):
+        text = re.sub(a, b, text)
+    return text.strip()
+
+
+def own_steps(conf, d, P):
+    """Has someone changed this phone's published flashing steps by hand?"""
+    p = published_instructions(d)
+    if not p:
+        return False
+    mine = bare_steps(with_this_build(read(p), d, P["version"], P["rom"]))
+    return all(bare_steps(generate_website_instructions(
+        P["rom"], d, P["version"], m, conf_for(conf, "INSTALL_NOTE", d), conf,
+        boot_zip_name(conf, d, P["version"], P["rom"]))) != mine for m in IMGS_MODES)
+
+
+def write_steps(conf, d, P):
+    """The flashing steps file for this release, the way P["steps"] says."""
+    P["instr"] = os.path.join(P["out"], d + "-instructions.md")
+    if P["steps"] == 3:
+        P["instr"] = None
+    elif P["steps"] == 0 or not published_instructions(d) and P["steps"] == 1:
+        with open(P["instr"], "w", encoding="utf-8") as f:
+            f.write(generate_website_instructions(P["rom"], d, P["version"], P["imgs_mode"],
+                                                  conf_for(conf, "INSTALL_NOTE", d), conf, P["boot_name"]))
+    elif P["steps"] == 1:
+        with open(P["instr"], "w", encoding="utf-8") as f:
+            f.write(with_this_build(read(published_instructions(d)), d, P["version"], P["rom"]))
+
+
+def remake_notes(d, days):
+    dev_dir = next((x for x in sorted(glob.glob(os.path.join(TOP, "device", "*", d))) if os.path.isdir(x)), None)
+    return make_notes(TOP, d, days, os.path.relpath(dev_dir, TOP) if dev_dir else None)[0]
+
+
+def plan_phone(conf, d, rom, days):
+    """Everything a release of this build needs, filled in the usual way."""
+    out_dir, m = os.path.dirname(rom), NAME_RE.match(os.path.basename(rom))
+    P = {"rom": rom, "out": out_dir, "variant": build_variant(out_dir), "facts": device_facts(d),
+         "version": m.group("version") if m else conf.get("VERSION", ""), "boot_imgs": payload_boot_images(rom)}
+    try:
+        P["old"] = json.loads(read(os.path.join(REPO, "builds", P["variant"], d + ".json"))).get("response", [])
+    except (OSError, ValueError, AttributeError):
+        P["old"] = []
+    set_files(conf, d, P, files_for(conf, d, P))
+    set_where(conf, d, P)
+    P["dev_file"] = os.path.join(out_dir, d + "-device-notes.txt")
+    if not (os.path.isfile(P["dev_file"]) and os.path.getmtime(P["dev_file"]) > os.path.getmtime(rom)):
+        made = os.path.join(out_dir, d + "-notes.txt")
+        write_lines(P["dev_file"], device_part(read(made)) if os.path.isfile(made) else remake_notes(d, days))
+    P["steps"] = 1 if own_steps(conf, d, P) else 0
+    write_steps(conf, d, P)
+    return P
+
+
+class Plan:
+    """The phones being released, their settings and the checks."""
+
+    def __init__(self, conf, builds):
+        self.conf, self.days = conf, int(conf.get("CHANGELOG_DAYS") or 4)
+        self.tpls, self.imgs_tpl = {}, None
+        self.logins, self.can_push = {}, None
+        self.commit_only, self.pr = False, False
+        self.builds(builds)
+        tconf = tgpost.settings()
+        self.post = not github_posts(conf) and bool(tconf.get("TG_TOKEN") and tgpost.targets_for(tconf, self.devices[0]))
+
+    def builds(self, builds):
+        self.ph = {d: plan_phone(self.conf, d, rom, self.days) for d, rom in builds}
+        self.devices = list(self.ph)
+
+    def where(self):
+        for d, P in self.ph.items():
+            set_where(self.conf, d, P, self.tpls.get(d), self.imgs_tpl)
+
+    def names(self):
+        return [self.ph[d]["facts"]["model"] for d in self.devices]
+
+    def source(self, d=None):
+        return release_source(self.ph[d or self.devices[0]]["version"])
+
+    def login(self, d):
+        """(ok, message) of the phone's upload login, asked once."""
+        P = self.ph[d]
+        key = (P["host"], conf_for(self.conf, "SF_USER", d), hosts.remote(self.conf, d), P["folder"].split(":")[0]
+               if P["host"] == "server" else "")
+        if key not in self.logins:
+            self.logins[key] = hosts.check(self.conf, d)
+        return self.logins[key]
+
+    def checks(self):
+        """[(what, ok, text)]. ok None: worth knowing, but nothing to fix here."""
+        out, conf = [], self.conf
+        name, email = _git(REPO, "config", "user.name").strip(), _git(REPO, "config", "user.email").strip()
+        if not (name and email):
+            out.append(("git", False, "git doesn't know your name and email, so it can't commit the release"))
+        for d, P in self.ph.items():
+            cur = next((e for e in P["old"] if e.get("filename") != os.path.basename(P["rom"])), None)
+            if cur and zip_timestamp(P["rom"]) <= cur.get("timestamp", 0):
+                out.append(("newer", False, "%s: not newer than the build phones have (%s), so the Updater won't "
+                            "offer it. Build again, or pick another zip" % (d, cur.get("filename", "?"))))
+            elif cur:
+                out.append(("newer", True, ("%s: newer" % d if len(self.ph) > 1 else "Newer") +
+                            " than the build phones have now (%s)" % cur.get("version", "?")))
+        for ok, text in dict.fromkeys(self.login(d) for d in self.devices):
+            out.append(("host", ok, text))
+        dirty = [l[3:] for l in _git(REPO, "status", "--porcelain", "-uno").splitlines()]
+        if dirty:
+            out.append(("clean", False, "vendor/OTA has changes that aren't committed (%s): commit or undo them first "
+                        "(git -C vendor/OTA status)" % ", ".join(dirty[:4])))
+        if self.can_push is None:
+            self.can_push = can_push_ota(conf)
+            self.gh = (False, "") if self.can_push[0] else gh_status()
+            self.pr = not self.can_push[0] and self.gh[0]
+        if self.can_push[0]:
+            out.append(("push", True, "Can push to GitHub"))
+        elif self.pr:
+            out.append(("push", True, "It goes to a pull request from your fork (%s), and it's live once a lead "
+                        "merges it" % self.gh[1]))
+        elif self.commit_only:
+            out.append(("push", None, "Only committed here for now. Send it later with upload --pr"))
+        else:
+            out.append(("push", False, "Can't push to Alch3myOS/OTA, and the GitHub CLI isn't ready for a pull request"))
+        for v in dict.fromkeys(P["version"] for P in self.ph.values()):
+            src = release_source(v)
+            if not src:
+                out.append(("source", None, "changelogs/source.txt has nothing for %s yet, so this goes out without "
+                            "source changes" % v))
+            elif src[0] == changelog.NO_TITLE:
+                out.append(("source", None, "The newest notes in changelogs/source.txt have no title line above them"))
+        return out
+
+
+def screen_row(n, label, text, more=""):
+    print("  %s%d%s  %-15s%s%s" % (C["c"], n, C["0"], label, text, "  " + C["d"] + more + C["0"] if more else ""))
+
+
+def telegram_line(plan):
+    if github_posts(plan.conf):
+        chat = tgpost.simple_conf(os.path.join(HERE, "release.conf")).get("TELEGRAM_CHAT_ID", "")
+        return "GitHub posts it%s" % (" to " + chat if chat else "")
+    if not plan.post:
+        return "No post"
+    return "Posted to " + ", ".join(tgpost.targets_for(tgpost.settings(), plan.devices[0]))
+
+
+def show_plan(plan, checks, keys=False):
+    conf, many = plan.conf, len(plan.devices) > 1
+    print("\n %s⚗  Alch3myOS release%s\n" % (C["b"] + C["m"], C["0"]))
+    screen_row(1, "Phones" if many else "Phone", ", ".join("%s (%s)" % (P["facts"]["model"], d)
+                                                          for d, P in plan.ph.items()))
+
+    def rows(n, label, line):
+        for i, (d, P) in enumerate(plan.ph.items()):
+            text, more = line(d, P)
+            if i == 0:
+                screen_row(n, label, text, more)
+            else:
+                print("     %-15s%s%s" % ("", text, "  " + C["d"] + more + C["0"] if more else ""))
+
+    rows(2, "Build", lambda d, P: (os.path.basename(P["rom"]), "%s, %s" % (
+        human(os.path.getsize(P["rom"])), ago(os.path.getmtime(P["rom"])))))
+    same = len({P["files"] for P in plan.ph.values()}) == 1
+    if same:
+        screen_row(3, "Files", FILES[plan.ph[plan.devices[0]]["files"]][0])
+    else:
+        rows(3, "Files", lambda d, P: (FILES[P["files"]][0], d))
+    rows(4, "Goes to", lambda d, P: (hosts.describe(conf, d, P["version"], P["folder"]),
+                                    "%s/ for the .img files" % P["imgs_sub"] if P["imgs_sub"] and P["host"] != "manual" and
+                                    any(n.endswith(".img") for n in P["upload_names"]) else ""))
+
+    def news(d, P):
+        n = len(device_part(read(P["dev_file"])))
+        return "%d change%s for the %s" % (n, "" if n == 1 else "s", P["facts"]["model"]) if n else \
+            "Nothing just for the %s" % P["facts"]["model"], ""
+    rows(5, "What's new", news)
+    rows(6, "Install steps", lambda d, P: (STEPS[P["steps"]], d if many else ""))
+    screen_row(7, "Telegram", telegram_line(plan))
+    have = [LINK_LABELS[k] for k in LINK_KEYS if conf_for(conf, k.upper(), plan.devices[0])]
+    screen_row(8, "Updater links", ", ".join(have) or "none")
+    src = plan.source()
+    if src:
+        print("\n     %sSource changes: %d from changelogs/source.txt%s%s" % (
+            C["d"], len(src[1]), " (%s)" % src[0] if src[0] != changelog.NO_TITLE else "", C["0"]))
     print()
+    for _, ok, text in checks:
+        if ok is False and len(text) > 130 and ". " in text:
+            text = text.split(". ")[0] + (". Enter helps you fix it" if keys else "")
+        print("  %s %s" % (C["g"] + "✔" + C["0"] if ok else C["y"] + ("·" if ok is None else "✗") + C["0"], text))
+    if not keys:
+        return
+    print("\n  %sEnter releases it   1-8 change one   t testers first   u files only   o already uploaded\n"
+          "  d dry run   ? help   q quit%s" % (C["d"], C["0"]))
+
+
+def pick_phones(plan, builds):
+    newest = {}
+    for d, p in builds:
+        newest.setdefault(d, p)
+    opts = [("%s (%s)" % (device_facts(d)["model"], d), os.path.basename(p)) for d, p in newest.items()]
+    if len(newest) > 1:
+        opts.append(("All of them", "the newest build of each"))
+    topic("build")
+    print("\n Which phone?")
+    c = pick("Phone", opts)
+    plan.builds(list(newest.items()) if c == len(newest) else [list(newest.items())[c]])
+    plan.where()
+
+
+def pick_build(plan, builds):
+    topic("build")
+    print("\n Which build?")
+    mine = [(d, p) for d, p in builds if d in plan.ph][:9]
+    c = pick("Build", [(os.path.basename(p), "%s, %s" % (human(os.path.getsize(p)), ago(os.path.getmtime(p))))
+                       for _, p in mine])
+    d, rom = mine[c]
+    plan.builds([(x, rom if x == d else P["rom"]) for x, P in plan.ph.items()])
+    plan.where()
+
+
+def pick_files(plan):
+    topic("what")
+    print("\n What goes online?")
+    have = any(P["boot_imgs"] for P in plan.ph.values())
+    opts = [(FILES[i][0], ["the IMGs button opens their folder" if i == 0 else "", "", "", "", "only with u, no release"][i])
+            for i in (range(5) if have else (3,))]
+    if not have:
+        print("   %s(there are no boot images in this ROM zip)%s" % (C["d"], C["0"]))
+    cur = plan.ph[plan.devices[0]]["files"]
+    c = pick("Files", opts, cur + 1 if have else 1)
+    for d, P in plan.ph.items():
+        set_files(plan.conf, d, P, c if P["boot_imgs"] else 3)
+        write_steps(plan.conf, d, P) if P["steps"] == 0 else None
+    plan.where()
+
+
+def pick_steps(plan):
+    topic("instructions")
+    for d, P in plan.ph.items():
+        has = published_instructions(d)
+        print("\n %sInstall steps for the %s%s  %s(the website's install page)%s" % (
+            C["b"], P["facts"]["model"], C["0"], C["d"], C["0"]))
+        opts = [(STEPS[0], "")] + ([(STEPS[1], "")] if has else []) + [("Edit them", "opens them in your editor"),
+                                                                      ("Leave the website's as they are", "")]
+        label = opts[pick("Steps", opts, 2 if P["steps"] == 1 and has else 1)][0]
+        if label == "Edit them":
+            if not P["instr"]:
+                P["steps"] = 1 if has else 0
+                write_steps(plan.conf, d, P)
+            edit(P["instr"])
+            P["steps"] = 2
+        else:
+            P["steps"] = STEPS.index(label) if label in STEPS else 3
+            write_steps(plan.conf, d, P)
+
+
+def pick_telegram(plan):
+    """Shows the real post for this build, and (when you post it yourself) whether to."""
+    topic("telegram")
+    tconf = tgpost.settings()
+    for d in plan.devices:
+        state = post_state(plan, d)
+        text, kb, _ = tgpost.render(state, tconf, None, fit_caption=True)
+        print("\n %sThe post for the %s%s" % (C["b"], plan.ph[d]["facts"]["model"], C["0"]))
+        for l in tgpost.plain(text).splitlines():
+            print("   %s│%s %s" % (C["c"], C["0"], l))
+        print("   %s└%s %s" % (C["c"], C["0"], "  ".join("[%s]" % b["text"] for row in kb["inline_keyboard"] for b in row)))
+    if github_posts(plan.conf):
+        print("   %sGitHub posts it when the release lands.%s" % (C["d"], C["0"]))
+        ask("Enter goes back:")
+    elif tconf.get("TG_TOKEN") and tgpost.targets_for(tconf, plan.devices[0]):
+        plan.post = yes("Post it when it's out?", plan.post)
+    elif yes("Telegram isn't set up. Set it up now?"):
+        plan.post = setup_telegram(plan.conf, plan.devices)
+
+
+def post_state(plan, d, links=None):
+    """What tools/telegram.py needs to know about this release."""
+    conf, P = plan.conf, plan.ph[d]
+    when = utc(zip_timestamp(P["rom"]))
+    if links is None:
+        try:
+            links = {"download": hosts.link(conf, d, P["version"], P["folder"], os.path.basename(P["rom"]), planned=True),
+                     "boot": imgs_link(conf, d, P["version"], P["folder"], P["boot_name"] or "", P["imgs_mode"],
+                                       planned=True, sub=P["imgs_sub"]) if "IMGs" in P["what"] else ""}
+        except hosts.HostError:
+            links = {}
+    src = plan.source(d)
+    m = NAME_RE.match(os.path.basename(P["rom"]))
+    return {"values": {"model": P["facts"]["model"], "device": d, "version": P["version"],
+                       "android": conf.get("ANDROID_VERSION") or "17",
+                       "status": m.group("type").upper() if m else conf.get("BUILDTYPE", "OFFICIAL"),
+                       "maintainer_name": conf_for(conf, "MAINTAINER", d) or "Alch3myOS",
+                       "date": "%s %d, %d" % (when.strftime("%B"), when.day, when.year),
+                       "size_bytes": os.path.getsize(P["rom"]), "filename": os.path.basename(P["rom"])},
+            "changes": {"source": src[1] if src else [], "device": device_part(read(P["dev_file"]))},
+            "links": links}
+
+
+def where_step(plan):
+    """Where each phone's files go: another folder, another place, or check it now."""
+    conf, devices, ph = plan.conf, plan.devices, plan.ph
+    many = len(devices) > 1
+    while True:
+        topic("where")
+        print("\n %sWhere it goes%s" % (C["b"], C["0"]))
+        for d in devices:
+            P = ph[d]
+            own = [n for n in P["upload_names"] if P["imgs_sub"] and n.endswith(".img")]
+            names = [n for n in P["upload_names"] if n not in own]
+            if P["host"] == "sourceforge":
+                tree = sfupload.tree(conf.get("SF_PROJECT", "?"), P["folder"], names, P["imgs_sub"], own)
+                for l in (tree if d == devices[0] else tree[1:]):
+                    print(l)
+            else:
+                print("   %s%s%s  %s" % (C["c"] + (d + "  ") if many else "", hosts.NAMES[P["host"]].split(" (")[0],
+                                         C["0"], C["d"] + hosts.describe(conf, d, P["version"], P["folder"]) + C["0"]))
+                for l in sfupload.branches(names, P["imgs_sub"], own, "     "):
+                    print(l)
+        loose = [d for d in devices if any(n.endswith(".img") for n in ph[d]["upload_names"]) and ph[d]["host"] != "manual"]
+        if any(ph[d]["host"] != "manual" for d in devices):
+            print("   %sMissing folders get made before the upload.%s" % (C["d"], C["0"]))
+        a = ask("Enter) looks right   f) another folder   %sh) another place   c) check now   ?) help  >" % (
+            "i) folder for the IMGs   " if loose else "")).lower()
+        if a == "f":
+            tkeys = [d for d in devices if hosts.template_key(conf, d)]
+            if not tkeys:
+                continue
+            print("   %s{device} and {version} get filled in%s" % (C["d"], C["0"]))
+            nf = ask("Folder (now %s):" % ph[tkeys[0]]["folder"]).strip()
+            if nf:
+                for d in tkeys:
+                    plan.tpls[d] = nf.strip("/") if ph[d]["host"] == "sourceforge" else nf.rstrip("/")
+        elif a == "i" and loose:
+            print("   %sThe .img files get a folder of their own. {device} and {version} get filled in.%s" % (C["d"], C["0"]))
+            nf = ask("Folder for the IMGs (now %s; - for none):" % (ph[loose[0]]["imgs_sub"] or "none, they're next to the ROM")).strip()
+            if nf:
+                plan.imgs_tpl = "" if nf == "-" else nf
+        elif a == "h":
+            who = devices[0] if not many else devices[pick("Which phone?", [(d, "") for d in devices])]
+            setup_host(conf, who, devices)
+            plan.tpls.pop(who, None)
+            plan.logins.clear()
+        elif a == "c":
+            plan.logins.clear()
+            for d in devices:
+                ok, why = plan.login(d)
+                tick(ok, "%s: %s" % (d, why))
+                if not ok:
+                    guide(ph[d]["host"])
+                if ok and ph[d]["host"] == "sourceforge":
+                    full_path = hosts.under(ph[d]["folder"], ph[d]["imgs_sub"] if d in loose else "")
+                    ok, why = sfupload.ensure_folders(conf_for(conf, "SF_USER", d), conf.get("SF_PROJECT"), full_path)
+                    tick(ok, "%s/ is ready" % full_path, "couldn't make %s/: %s" % (full_path, why))
+        elif a == "":
+            return
+        plan.where()
+
+
+def ready(plan, asking=True, how="release"):
+    """Goes through what the checks found. Offers to fix it, or says how. False: back to the screen."""
+    conf = plan.conf
+    for _ in range(6):
+        bad = [(what, text) for what, ok, text in plan.checks() if ok is False and
+               not (how == "files" and what != "host") and not (how == "ota" and what == "host")]
+        if not bad:
+            break
+        if not asking:
+            for what, text in bad:
+                guide({"host": plan.ph[plan.devices[0]]["host"], "push": "gitpush", "newer": "build"}.get(what, "checks"), text)
+            raise Fail("nothing was uploaded or changed. Fix the above, then run it again")
+        what, text = bad[0]
+        if what == "host":
+            d = next(d for d in plan.devices if not plan.login(d)[0])
+            guide(plan.ph[d]["host"], text)
+            if not yes("Fix it now (sets up where %s's files go)?" % d):
+                return False
+            setup_host(conf, d, plan.devices)
+            plan.logins.clear()
+            plan.where()
+        elif what == "git":
+            guide("git", text)
+            name, email = ask("Your name for commits:"), ask("Your email for commits:")
+            if not name or not email:
+                return False
+            subprocess.run(["git", "config", "--global", "user.name", name])
+            subprocess.run(["git", "config", "--global", "user.email", email])
+        elif what == "push":
+            topic("gitpush")
+            print("\n %s%s%s" % (C["y"], text, C["0"]))
+            if yes("Set up the GitHub CLI now, so releases go to pull requests from your fork?") and setup_gh()[0]:
+                plan.can_push = None
+            elif yes("Carry on, and only commit it here for now (send it later with upload --pr)?", False):
+                plan.commit_only = True
+            else:
+                return False
+        else:
+            print("\n %s%s%s" % (C["y"], text, C["0"]))
+            if what == "clean" or not yes("Release it anyway?", False):
+                return False
+            break
+    if asking and how != "files" and plan.can_push[0] and not plan.source() and \
+            not yes("changelogs/source.txt has nothing for %s yet. Release it without source changes?"
+                    % plan.ph[plan.devices[0]]["version"], False):
+        print("   %sAdd them on top of changelogs/source.txt on GitHub, then press Enter again here.%s" % (C["d"], C["0"]))
+        catch_up(conf)
+        return False
+    return True
+
+
+def menu(argv, then=None):
+    """`upload`: one screen with everything filled in. then: go straight to one of its keys."""
+    print("\n %s⚗  Alch3myOS%s" % (C["b"] + C["m"], C["0"]))
     fresh_start(load_conf(os.path.join(HERE, "release.conf")))
     if not os.path.isfile(LOCAL_CONF):
-        print(" First time here? Setup asks where your files go and sets up Telegram (a few minutes, once).")
+        print(" First time here? Setup asks where your files go (a few minutes, once).")
         if yes("Set up now?"):
             setup()
             print()
@@ -2271,448 +2616,176 @@ def menu(argv):
         guide("build", "No Alch3myOS build found in out/ yet.")
         raise Fail("no Alch3myOS zips in out/target/product/%s; run m bacon first"
                    % (argv[0] + "/" if argv else "*/"))
-    newest = {}
-    for d, p_ in builds:
-        newest.setdefault(d, p_)
-    if len(builds) == 1:
-        chosen_builds = builds
-        print(" Build: %s%s%s  %s" % (C["b"], os.path.basename(builds[0][1]), C["0"],
-                                      C["d"] + ago(os.path.getmtime(builds[0][1])) + C["0"]))
-    else:
-        print(" Builds in out/:")
-        opts = [("%-9s %s" % (d, os.path.basename(p_)), "%s, %s" % (human(os.path.getsize(p_)), ago(os.path.getmtime(p_))))
-                for d, p_ in builds[:9]]
-        if len(newest) > 1:
-            opts.append(("All phones", "the newest build of each: %s" % ", ".join(newest)))
-        c = pick("Which build?", opts)
-        chosen_builds = list(newest.items()) if c == len(builds[:9]) else [builds[c]]
-    devices = [d for d, _ in chosen_builds]
     conf = load_conf(os.path.join(HERE, "release.conf"))
-    days = int(conf.get("CHANGELOG_DAYS") or 4)
-    style = (conf.get("JSON_STYLE") or "lean").lower()
-    ph = {}
-    for d, rom in chosen_builds:
-        out_dir = os.path.dirname(rom)
-        m = NAME_RE.match(os.path.basename(rom))
-        variant = build_variant(out_dir)
-        try:
-            old = json.loads(read(os.path.join(REPO, "builds", variant, d + ".json"))).get("response", [])
-        except Exception:
-            old = []
-        ph[d] = {"rom": rom, "out": out_dir, "variant": variant, "old": old, "facts": device_facts(d),
-                 "version": m.group("version") if m else conf.get("VERSION", ""),
-                 "boot_imgs": payload_boot_images(rom)}
-    many = len(devices) > 1
-
-    print("\n What do you want to do%s?" % (" with %d phones" % len(devices) if many else ""))
-    topic("action")
-    action = pick("Choice", [
-        ("Release it", "upload, update the OTA, push to GitHub"),
-        ("Upload files only", "no OTA update"),
-        ("OTA update only", "the files are already uploaded"),
-        ("Dry run", "show what would happen, change nothing"),
-    ])
-    full, upload_only, ota_only, dry = (action == i for i in range(4))
-    uploading = not ota_only
-
-    what = ["ROM zip"]
-    if uploading:
-        topic("what")
-        print("\n What to upload?")
-        if any(ph[d]["boot_imgs"] for d in devices):
-            c = pick("Choice", [("ROM zip", "" if many else "%s, %s" % (os.path.basename(ph[devices[0]]["rom"]),
-                                                                      human(os.path.getsize(ph[devices[0]]["rom"])))),
-                                ("IMGs", "boot, init_boot, vendor_boot, dtbo, vendor_kernel_boot (from the ROM zip, release-signed)"),
-                                ("ROM zip + IMGs", "both, one after the other")])
-            what = [["ROM zip"], ["IMGs"], ["ROM zip", "IMGs"]][c]
+    plan = Plan(conf, builds[:1])
+    if then == "t":
+        import releases
+        rc = releases.testers(plan)
+        if rc is None:
+            raise Fail("nothing was uploaded; your testers didn't get anything")
+        return rc
+    while True:
+        print(" %sChecking your logins and GitHub ...%s" % (C["d"], C["0"])) if not plan.logins else None
+        show_plan(plan, plan.checks(), keys=True)
+        topic("screen")
+        forget_keys()
+        a = ask(">").lower()
+        if a in ("q", "quit"):
+            raise Fail("cancelled; nothing was changed")
+        if a == "1":
+            pick_phones(plan, builds if argv else find_builds())
+        elif a == "2":
+            pick_build(plan, builds)
+        elif a == "3":
+            pick_files(plan)
+        elif a == "4":
+            where_step(plan)
+        elif a == "5":
+            for d, P in plan.ph.items():
+                notes_step(P["facts"]["model"], P["dev_file"], lambda d=d: remake_notes(d, plan.days), plan.days)
+        elif a == "6":
+            pick_steps(plan)
+        elif a == "7":
+            pick_telegram(plan)
+        elif a == "8":
+            links_step(conf, plan.devices)
+        elif a == "d":
+            release(plan, "dry")
+            ask("Enter goes back:")
+        elif a == "t":
+            import releases
+            rc = releases.testers(plan)
+            if rc is not None:
+                return rc
+        elif a in ("", "o", "u"):
+            if a != "u" and any("ROM zip" not in P["what"] for P in plan.ph.values()):
+                print("\n %sA release needs the ROM too. Pick other files with 3, or u uploads just these.%s" % (C["y"], C["0"]))
+            elif a == "u":
+                if ready(plan, how="files"):
+                    return release(plan, "files")
+            elif ready(plan, how="ota" if a == "o" else "release"):
+                return release(plan, "ota" if a == "o" else "release")
         else:
-            print("   %s(no IMGs in the ROM zip's payload, so just the ROM zip)%s" % (C["d"], C["0"]))
-        if full and "ROM zip" not in what:
-            print("   %sThe OTA update links to the ROM zip, so it goes up too.%s" % (C["y"], C["0"]))
-            what.insert(0, "ROM zip")
-    for d in devices:
-        P = ph[d]
-        P["what"] = [w for w in what if w != "IMGs" or P["boot_imgs"]]
-        P["boot_name"] = boot_zip_name(conf, d, P["version"], P["rom"])
-        if "IMGs" not in P["what"]:
-            same = next((e for e in P["old"] if e.get("filename") == os.path.basename(P["rom"])), None)
-            link = (same or {}).get("recovery", "")
-            P["boot_name"] = link.rstrip("/").split("/")[-2] if link.endswith("/download") else None
-    asked = None
-    for d in devices:
-        P = ph[d]
-        P["imgs_mode"] = "zip"
-        if "IMGs" in P["what"]:
-            P["imgs_mode"] = imgs_mode_setting(conf, d)
-            if not P["imgs_mode"]:
-                asked = asked or resolve_imgs_upload_choice(None, conf, d, interactive=True)
-                P["imgs_mode"] = asked
+            print("   %sPick a number or a letter from the last lines, or press Enter to release.%s" % (C["y"], C["0"]))
 
-    print("\n %sInstall instructions%s  %s(the website's Flashing instructions page%s)%s" % (
-        C["b"], C["0"], C["d"], ", and README.md next to the files on SourceForge" if sf_readme_on(conf) else "",
-        C["0"]))
-    topic("instructions")
-    have = [d for d in devices if published_instructions(d)]
-    opts = [("Standard", "clean install from stock + updating, written for each phone" if many else
-             "clean install from stock %s + updating, for the %s" % (ph[devices[0]]["facts"]["build_id"],
-                                                                     ph[devices[0]]["facts"]["model"]))]
-    if have:
-        opts.append(("Keep the published ones", "instructions/%s.md" % have[0] if not many else
-                     "%d of %d phones have some; the rest get Standard" % (len(have), len(devices))))
-    opts += [("Edit them", "opens them in your editor"), ("None", "")]
-    label = opts[pick("Choice", opts, 2 if have else 1)][0]
-    for d in devices:
-        P = ph[d]
-        P["instr"] = None
-        if label == "None":
-            continue
-        P["instr"] = os.path.join(P["out"], d + "-instructions.md")
-        published = published_instructions(d)
-        if label in ("Keep the published ones", "Edit them") and published:
-            shutil.copy(published, P["instr"])
-        else:
-            with open(P["instr"], "w", encoding="utf-8") as f:
-                f.write(generate_website_instructions(P["rom"], d, P["version"], P["imgs_mode"],
-                                                      conf_for(conf, "INSTALL_NOTE", d), conf, P["boot_name"]))
-        if label == "Edit them":
-            edit(P["instr"])
-        ls = [l for l in read(P["instr"]).splitlines() if l.strip()]
-        print("   %s✔ %s%s %s(%d steps)%s" % (C["g"], ls[0].lstrip("# ") if ls else d, C["0"], C["d"],
-                                             sum(1 for l in ls if re.match(r"\d+\. ", l)), C["0"]))
 
-    if not upload_only:
-        links_step(conf, devices)
-
-    tpls = {}
-    if uploading:
-        for d in devices:
-            if not conf_for(conf, "UPLOAD_HOST", d) and not conf.get("SF_USER") and not dry:
-                print("\n %sWhere should %s's files go? (asked once; `upload --setup` changes it)%s" % (C["b"], d, C["0"]))
-                setup_host(conf, d, devices)
-        while True:
-            topic("where")
-            print("\n %sWhere it goes%s" % (C["b"], C["0"]))
-            for d in devices:
-                P = ph[d]
-                P["host"] = hosts.host_of(conf, d)
-                P["folder"] = hosts.where(conf, d, P["version"], tpls.get(d))
-                names = ([os.path.basename(P["rom"])] if "ROM zip" in P["what"] else []) + \
-                    (imgs_names(P["boot_name"], P["boot_imgs"], P["imgs_mode"]) if "IMGs" in P["what"] else []) + \
-                    (["README.md"] if P["instr"] and P["host"] == "sourceforge" and sf_readme_on(conf) else [])
-                P["upload_names"] = names
-                if P["host"] == "sourceforge":
-                    tree = sfupload.tree(conf.get("SF_PROJECT", "?"), P["folder"], names)
-                    for l in (tree if d == devices[0] else tree[1:]):
-                        print(l)
-                else:
-                    print("   %s%s%s  %s" % (C["c"] + (d + "  ") if many else "", hosts.NAMES[P["host"]].split(" (")[0],
-                                             C["0"], C["d"] + hosts.describe(conf, d, P["version"], P["folder"]) + C["0"]))
-                    for i, n in enumerate(names):
-                        print("     %s %s" % ("└─" if i == len(names) - 1 else "├─", n))
-            if any(ph[d]["host"] != "manual" for d in devices):
-                print("   %sMissing folders get made before the upload.%s" % (C["d"], C["0"]))
-            a = ask("Enter) looks right   f) another folder   h) another place   c) check now   ?) help  >").lower()
-            if a == "f":
-                tkeys = [d for d in devices if hosts.template_key(conf, d)]
-                if not tkeys:
-                    continue
-                print("   %s{device} and {version} get filled in%s" % (C["d"], C["0"]))
-                nf = ask("Folder (now %s):" % ph[tkeys[0]]["folder"]).strip()
-                if nf:
-                    for d in tkeys:
-                        tpls[d] = nf.strip("/") if ph[d]["host"] == "sourceforge" else nf.rstrip("/")
-                continue
-            if a == "h":
-                who = devices[0] if not many else devices[pick("Which phone?", [(d, "") for d in devices])]
-                setup_host(conf, who, devices)
-                tpls.pop(who, None)
-                continue
-            if a == "c":
-                for d in devices:
-                    ok, why = hosts.check(conf, d)
-                    tick(ok, "%s: %s" % (d, why))
-                    if not ok:
-                        guide(ph[d]["host"])
-                    if ok and ph[d]["host"] == "sourceforge" and not dry:
-                        ok, why = sfupload.ensure_folders(conf_for(conf, "SF_USER", d), conf.get("SF_PROJECT"), ph[d]["folder"])
-                        tick(ok, "%s/ is ready" % ph[d]["folder"], "couldn't make %s/: %s" % (ph[d]["folder"], why))
-                continue
-            break
-    else:
-        for d in devices:
-            ph[d]["host"] = hosts.host_of(conf, d)
-            ph[d]["folder"] = hosts.where(conf, d, ph[d]["version"])
-
-    src_file = src_title = published = None
-    kept = False
-    if not upload_only:
-        made = {}
-
-        def remake(d, part):
-            if d not in made:
-                dev_dir = next((x for x in sorted(glob.glob(os.path.join(TOP, "device", "*", d))) if os.path.isdir(x)), None)
-                made[d] = split_notes(make_notes(TOP, d, days, os.path.relpath(dev_dir, TOP) if dev_dir else None)[0])
-            return made[d][0 if part == "src" else 1]
-
-        built = {}
-        for d in devices:
-            notes = os.path.join(ph[d]["out"], d + "-notes.txt")
-            s_, d_, o_ = split_notes(read(notes)) if os.path.isfile(notes) else ([], [], [])
-            built[d] = (s_, d_ or o_ or ([] if s_ else remake(d, "dev")))
-        first = devices[0]
-        shared = release_source(ph[first]["version"], days)
-        if shared:
-            start, note = shared[1], "✔ from changelogs/source.txt (%s): every phone shows the same" % (shared[0] or "no title")
-        else:
-            start, note = built[first][0], ""
-            if not start:
-                print("\n %sNo source changes for %s in changelogs/source.txt or from the build, so they're "
-                      "made from the commits.%s" % (C["d"], ph[first]["version"], C["0"]))
-                start = remake(first, "src")
-        published = shared or next(((t, ls) for t, ls, _ in source_blocks(source_text()) if ls), None)
-        src_file, kept = notes_step("Source changes", "the same for every phone",
-                                    os.path.join(ph[first]["out"], "source-notes.txt"),
-                                    start, lambda: remake(first, "src"), days, note, editable=is_lead(conf),
-                                    published=published, kept=bool(shared))
-        if src_file and kept and names_release(published[0], ph[first]["version"]):
-            src_title = published[0]
-        elif src_file and shared and not released_as(shared[0]):
-            src_title = shared[0]
-        for d in devices:
-            ph[d]["dev_file"], _ = notes_step("Device changes", "%s only" % ph[d]["facts"]["model"],
-                                              os.path.join(ph[d]["out"], d + "-device-notes.txt"),
-                                              built[d][1], (lambda d=d: remake(d, "dev")), days)
-
-    topic("push")
-    push = (full or ota_only) and not dry and yes("\n Push the OTA update to GitHub now?")
-    if (full or ota_only) and not dry and not _git(REPO, "config", "user.email").strip():
-        topic("git")
-        guide("git", "git doesn't know who you are yet, so it can't commit the OTA update.")
-        name = ask("Your name for commits:")
-        email = ask("Your email for commits:")
-        if not name or not email:
-            raise Fail("git needs a name and email; nothing was changed")
-        subprocess.run(["git", "config", "--global", "user.name", name])
-        subprocess.run(["git", "config", "--global", "user.email", email])
-        tick(True, "commits as %s <%s>" % (name, email))
-    post_tg = False
-    offer_pr = pr_mode = False
-    if push and github_posts(conf):
-        print("   %sTelegram: GitHub posts it when the push lands.%s" % (C["d"], C["0"]))
-    elif push:
-        topic("telegram")
-        tconf = tgpost.settings()
-        where_tg = tgpost.targets_for(tconf, devices[0])
-        if tconf.get("TG_TOKEN") and where_tg:
-            post_tg = yes("Post it to Telegram (%s) when it's out?" % ", ".join(where_tg))
-        elif yes("Post it to Telegram when it's out? (sets up the bot, once)", False):
-            post_tg = setup_telegram(conf, devices)
-
-    topic("checks")
-    print("\n %sChecks%s" % (C["b"], C["0"]))
-    failed = set()
-
-    def check(ok, good, bad, tag):
-        (failed.discard if ok else failed.add)(tag)
-        print("   %s %s" % (C["g"] + "✔" + C["0"] if ok else C["y"] + "✗" + C["0"], good if ok else bad))
-        return ok
-
-    if not upload_only:
-        for d in devices:
-            cur = next((e for e in ph[d]["old"] if e.get("filename") != os.path.basename(ph[d]["rom"])), None)
-            if cur:
-                check(zip_timestamp(ph[d]["rom"]) > cur.get("timestamp", 0),
-                      "%s: newer than the build phones have now" % d,
-                      "%s: not newer than the build phones have now (%s): the Updater won't offer it.\n"
-                      "     Build again (m bacon), or pick the right zip." % (d, cur.get("filename", "?")), "newer-" + d)
-    if uploading:
-        seen = {}
-        for d in devices:
-            while ph[d]["host"] != "manual":
-                key = (ph[d]["host"], conf_for(conf, "SF_USER", d), hosts.remote(conf, d), ph[d]["folder"].split(":")[0])
-                if key in seen:
-                    break
-                seen[key] = hosts.check(conf, d)
-                if check(seen[key][0], seen[key][1], seen[key][1], "host-" + d) or dry:
-                    break
-                guide(ph[d]["host"])
-                if not yes("Fix it now (sets up where %s's files go)?" % d):
-                    break
-                setup_host(conf, d, devices)
-                failed.discard("host-" + d)
-                ph[d]["host"] = hosts.host_of(conf, d)
-                ph[d]["folder"] = hosts.where(conf, d, ph[d]["version"], tpls.get(d))
-                seen.pop(key, None)
-    if not upload_only:
-        dirty = [l[3:] for l in _git(REPO, "status", "--porcelain", "-uno").splitlines()]
-        if dirty:
-            check(False, "", "vendor/OTA has changes that aren't committed (%s), so the release can't be "
-                  "committed:\n     commit or undo them first (git -C vendor/OTA status)" % ", ".join(dirty[:4]), "clean")
-    if push:
-        can_push, why = can_push_ota(conf)
-        if not check(can_push, "Can push to GitHub (OTA, branch %s)" % conf.get("OTA_BRANCH", "17"),
-                     "Can't push to Alch3myOS/OTA (%s)" % (why or "no access"), "push"):
-            gh_ok, who = gh_status()
-            if not gh_ok and yes("Set up the GitHub CLI now, so the release goes to a pull request from your fork?"):
-                gh_ok, who = setup_gh()
-            if gh_ok:
-                check(True, "The release goes to a pull request from your fork (%s); it's live once a lead "
-                      "merges it" % who, "", "push")
-                push, post_tg, pr_mode = False, False, True
-            else:
-                guide("gitpush")
-                if yes("Carry on, and only commit it here for now (a pull request or push later)?"):
-                    push, post_tg = False, False
-                    failed.discard("push")
-                    offer_pr = True
-    if post_tg:
-        tconf = tgpost.settings()
-        if not tgpost.banner_for(tconf, devices[0], version=ph[devices[0]]["version"]):
-            print("   %s· No banner: posts go out as text. Add one at vendor/OTA/telegram/banner.png "
-                  "(wide, about 1280 x 640).%s" % (C["d"], C["0"]))
-    if style == "full":
-        print("   %s· JSON_STYLE=full: the JSON keeps md5, sha256 and every link key for older Updaters%s" % (C["d"], C["0"]))
-    if failed and not dry and not yes("Something above needs a look. Carry on anyway?", False):
-        raise Fail("stopped before changing anything")
-
-    print("\n %sReady:%s" % (C["b"], C["0"]))
-    tool = conf.get("UPLOAD_TOOL", "auto").replace("auto", "rsync" if shutil.which("rsync") else "scp")
-    for d in devices:
-        P = ph[d]
-        if many:
-            print("   %s%s%s" % (C["c"], d, C["0"]))
-        if uploading:
-            n = len(P.get("upload_names") or P["what"])
-            print("   upload  %d file%s %s %s  %s%s%s" % (
-                n, "" if n == 1 else "s", "by hand, then paste the links" if P["host"] == "manual" else "to",
-                "" if P["host"] == "manual" else hosts.describe(conf, d, P["version"], P["folder"]),
-                C["d"], "(%s)" % ("rclone" if P["host"] == "rclone" else tool) if P["host"] != "manual" else "", C["0"]))
-        if not upload_only:
-            parts = ["builds/%s/%s.json" % (P["variant"], d)]
-            if src_file or P.get("dev_file"):
-                parts.append("changelogs/%s.txt" % d)
-            if P["instr"]:
-                parts.append("instructions/%s.md" % d)
-            print("   OTA     " + "\n           ".join(parts))
-    if not upload_only:
-        new_src = src_file and not (kept and src_title and same_notes(read(src_file).splitlines(), published[1]))
-        print("           %s%sthen %s" % ("changelogs/source.txt\n           " if new_src else "", "",
-                                          "push to %s" % conf.get("OTA_BRANCH", "17") if push
-                                          else "a pull request from your fork" if pr_mode
-                                          else "commit only" if not dry else "nothing written"))
-    if post_tg:
-        print("   post    to Telegram (%s)" % ", ".join(tgpost.targets_for(tgpost.settings(), devices[0])))
-    topic("go")
-    if not dry and not yes("Go?"):
-        raise Fail("cancelled; nothing was changed")
-    print()
-
+def release(plan, how="release"):
+    """Does it. how: release, ota (the files are up already), files (no release), dry (changes nothing)."""
     import tempfile
+    conf, ph, devices = plan.conf, plan.ph, plan.devices
+    many, dry = len(devices) > 1, how == "dry"
+    push = how in ("release", "ota") and not plan.commit_only and not plan.pr
     done = []
     for d in devices:
         P = ph[d]
-        if many:
-            print(" %s━━ %s ━━%s" % (C["b"], P["facts"]["model"] + " (" + d + ")", C["0"]))
-        boot_zip = make_boot_zip(P["rom"], P["boot_name"]) if ("IMGs" in P["what"] and not dry) else None
-        if upload_only:
-            boot_files, imgs_tmp = prepare_boot_zip_artifacts(boot_zip, P["imgs_mode"])
+        print("\n %s━━ %s (%s) ━━%s" % (C["b"], P["facts"]["model"], d, C["0"]))
+        key = release_key_for(P["rom"])
+        if how == "release":
+            import releases
+            releases.move_from_testing(conf, d, P, key)
+        needs = "IMGs" in P["what"] and how in ("release", "files")
+        boot_zip = make_boot_zip(P["rom"], P["boot_name"] or boot_zip_name(conf, d, P["version"], P["rom"])) if needs else None
+        if how == "files":
+            boot_files, tmp = prepare_boot_zip_artifacts(boot_zip, P["imgs_mode"])
             up = ([P["rom"]] if "ROM zip" in P["what"] else []) + boot_files
-            tmp = None
-            if P["instr"] and P["host"] == "sourceforge" and sf_readme_on(conf):
-                tmp = tempfile.mkdtemp(prefix="alch3my-readme-")
-                shutil.copy(P["instr"], os.path.join(tmp, "README.md"))
-                up.append(os.path.join(tmp, "README.md"))
             try:
-                hosts.upload(conf, d, P["folder"], up)
+                upload_files(conf, d, P["folder"], up, P["imgs_sub"], key)
                 for f in up:
-                    if P["host"] != "manual" and not f.endswith("README.md"):
+                    if P["host"] != "manual" and not (P["imgs_sub"] and f.endswith(".img")):
                         print("    %s%s%s" % (C["d"], hosts.link(conf, d, P["version"], P["folder"], os.path.basename(f)), C["0"]))
+                page = hosts.folder_link(conf, d, P["version"], P["folder"], P["imgs_sub"])
+                if P["imgs_sub"] and page and any(f.endswith(".img") for f in up):
+                    print("    %s%s%s" % (C["d"], page, C["0"]))
             except hosts.HostError as e:
                 raise Fail(str(e))
             finally:
-                for t in (tmp, imgs_tmp):
-                    if t:
-                        shutil.rmtree(t, ignore_errors=True)
+                shutil.rmtree(tmp, ignore_errors=True) if tmp else None
             continue
-        args = [P["rom"], "--device", d, "--variant", P["variant"], "--where", P["folder"],
-                "--imgs-mode", P["imgs_mode"]]
-        if src_file:
-            args += ["--source-notes", src_file]
-            if src_title is not None:
-                args += ["--source-title=" + src_title]
-        if P.get("dev_file"):
-            args += ["--device-notes", P["dev_file"]]
-        if not src_file and not P.get("dev_file"):
-            args += ["--changelog-text", ""]
+        args = [P["rom"], "--device", d, "--variant", P["variant"], "--where", P["folder"], "--imgs-mode",
+                P["imgs_mode"], "--imgs-folder=" + P["imgs_sub"], "--device-notes", P["dev_file"]]
         if P["instr"]:
             args += ["--instructions", P["instr"]]
         if dry:
             tmp = tempfile.mkdtemp(prefix="alch3my-dry-")
+            link = (post_state(plan, d)["links"].get("boot") or "") if "IMGs" in P["what"] else ""
             try:
-                main(args + ["--out", tmp])
-                print("\n %sThe JSON it would publish:%s" % (C["b"], C["0"]))
-                print(read(os.path.join(tmp, d + ".json")))
-                cl = os.path.join(tmp, d + "-changelog.txt")
-                if os.path.isfile(cl):
-                    print(" %sThe changelog entry phones would show:%s" % (C["b"], C["0"]))
-                    print(entries(read(cl))[0][0])
-                    show_lines(entries(read(cl))[0][1], 30)
+                main(args + ["--out", tmp] + (["--boot-url", link] if link else []))
+                print("\n %sWould go up:%s %s" % (C["b"], C["0"], ", ".join(P["upload_names"]) or "nothing"))
+                print(" %sThe JSON it would publish:%s" % (C["b"], C["0"]))
+                print(read(os.path.join(tmp, d + ".json")).rstrip())
+                title, lines = entries(read(os.path.join(tmp, d + "-changelog.txt")))[0]
+                print(" %sWhat its Updater would show:%s\n   %s" % (C["b"], C["0"], title))
+                show_lines([l for l in lines if l.strip()], 30)
             finally:
                 shutil.rmtree(tmp, ignore_errors=True)
             continue
         if P["host"] == "manual":
-            args += manual_links(P, d, boot_zip, uploading)
-        elif full:
+            args += manual_links(P, d, boot_zip, how == "release")
+        elif how == "release":
             args += ["--upload"] + (["--boot-zip", boot_zip] if boot_zip else [])
+        elif "IMGs" in P["what"]:
+            try:
+                args += ["--boot-url", imgs_link(conf, d, P["version"], P["folder"], P["boot_name"], P["imgs_mode"], sub=P["imgs_sub"])]
+            except hosts.HostError as e:
+                print(" %sNo link for the boot images: %s%s" % (C["y"], e, C["0"]))
         if conf.get("SF_USER"):
             args += ["--sf-user", conf["SF_USER"]]
         main(args + ["--commit", "--quiet-end"])
-        dev_l = [l for l in bullets(read(P["dev_file"])) if l.strip()] if P.get("dev_file") else []
         e = json.loads(read(os.path.join(REPO, "builds", P["variant"], d + ".json")))["response"][0]
-        done.append((d, e, dev_l))
-        print()
+        done.append((d, e, device_part(read(P["dev_file"]))))
+        if load_checkpoint(key).get("testing"):
+            mark_checkpoint(key, "testing", dict(load_checkpoint(key)["testing"], public=time.strftime("%Y-%m-%d %H:%M")))
     if dry:
-        print(" %sDry run: nothing uploaded, written or pushed.%s" % (C["y"], C["0"]))
+        print("\n %sDry run: nothing uploaded, written or pushed.%s" % (C["y"], C["0"]))
         return 0
-    if upload_only:
+    if how == "files":
         return 0
 
-    branch = conf.get("OTA_BRANCH", "17")
+    version = ph[devices[0]]["version"]
+    print()
+    send_ota(conf, devices, version, push, plan.pr)
+    src = plan.source()
+    src_l = src[1] if src else []
+    post = announcement(conf, done, src_l)
+    post_path = os.path.join(ph[devices[0]]["out"], ("release" if many else devices[0]) + "-announcement.txt")
+    with open(post_path, "w", encoding="utf-8") as f:
+        f.write(post)
+    if push and plan.post and not github_posts(conf):
+        for d, e, dev_l in done:
+            post_card(d, e, src_l, dev_l, key=release_key_for(ph[d]["rom"]))
+    shown = os.path.relpath(post_path)
+    print(" %sThe announcement as plain text, for XDA or anywhere else: %s%s" % (
+        C["d"], post_path if shown.startswith("..") else shown, C["0"]))
+    names = " and ".join(filter(None, [", ".join(plan.names()[:-1]), plan.names()[-1]]))
+    if push:
+        print("\n %s⚗  Released!%s The %s sees it in Settings > System > Updater within a few minutes."
+              % (C["b"] + C["m"], C["0"], names) if not many else
+              "\n %s⚗  Released!%s %s see it in Settings > System > Updater within a few minutes."
+              % (C["b"] + C["m"], C["0"], names))
+        if (conf.get("CHECK_RELEASE") or "yes").lower() != "no":
+            import releases
+            releases.verify(devices, wait=True)
+    elif plan.pr:
+        print("\n %s⚗  Sent for review.%s Phones see it once the pull request is merged%s."
+              % (C["b"] + C["m"], C["0"], "; Telegram posts it then" if github_posts(conf) else ""))
+    else:
+        print("\n Committed in vendor/OTA. Send it when you're ready: upload --pr")
+    return 0
+
+
+def send_ota(conf, devices, version, push, pr, title=None):
+    """Sends what's committed in vendor/OTA: pushed, or as a pull request, or neither."""
     if push:
         ok, why = push_ota(conf)
         if not ok:
             print(why)
             raise Fail("the push failed; everything is committed in vendor/OTA. Run upload --pr when "
                        "that's fixed: it pushes when it can, or opens a pull request from your fork")
-        print(" %s✔ Pushed to GitHub (OTA, branch %s)%s" % (C["g"], branch, C["0"]))
-    elif pr_mode:
-        print()
-        rc = sync_fork_and_push_pr(REPO, devices[0], ph[devices[0]]["version"], auto_open=True, devices=devices)
-        if rc != 0:
-            raise Fail("the release is committed in vendor/OTA, but the pull request didn't go up: "
+        print(" %s✔ Pushed to GitHub (OTA, branch %s)%s" % (C["g"], conf.get("OTA_BRANCH", "17"), C["0"]))
+    elif pr:
+        if sync_fork_and_push_pr(REPO, devices[0], version, auto_open=True, devices=devices, title=title) != 0:
+            raise Fail("it's committed in vendor/OTA, but the pull request didn't go up: "
                        "fix the line above, then run upload --pr")
-    src_l = [l for l in bullets(read(src_file)) if l.strip()] if src_file else []
-    post = announcement(conf, done, src_l)
-    post_path = os.path.join(ph[devices[0]]["out"], ("release" if many else devices[0]) + "-announcement.txt")
-    with open(post_path, "w", encoding="utf-8") as f:
-        f.write(post)
-    shown = os.path.relpath(post_path) if not os.path.relpath(post_path).startswith("..") else post_path
-    print("\n %sAnnouncement%s %s(saved as %s)%s" % (C["b"], C["0"], C["d"], shown, C["0"]))
-    print("   " + post.rstrip().replace("\n", "\n   "))
-    if post_tg:
-        for d, e, dev_l in done:
-            post_card(d, e, src_l, dev_l, key=release_key_for(ph[d]["rom"]))
-    if push:
-        print("\n %s⚗  Released!%s %s see it in Settings > System > Updater within a few minutes."
-              % (C["b"] + C["m"], C["0"], "Phones on " + ", ".join(devices)))
-    elif pr_mode:
-        print("\n %s⚗  Sent for review.%s Phones see it once the pull request is merged%s."
-              % (C["b"] + C["m"], C["0"], "; Telegram posts it then" if github_posts(conf) else ""))
-    else:
-        print("\n Committed in vendor/OTA. Push it when you're ready: git -C vendor/OTA push origin HEAD:%s" % branch)
-        if offer_pr and yes("Open a pull request on Alch3myOS/OTA from your fork now?"):
-            return sync_fork_and_push_pr(REPO, devices[0], ph[devices[0]]["version"])
-    return 0
 
 
 def github_posts(conf):
@@ -2722,16 +2795,13 @@ def github_posts(conf):
 
 def auto(device=None):
     """`upload --yes [phone]`: releases the newest build of each of your phones with no questions, the
-    choices `upload` would offer by default: the ROM zip + IMGs, the published flashing steps (or
-    standard ones), the changelogs from recent commits, push, post. Every check runs first; if one
-    fails it stops before anything is uploaded, with how to fix it."""
+    way the screen has it filled in. Every check runs first; if one fails it stops before anything is
+    uploaded, with how to fix it."""
     print("\n %s⚗  Alch3myOS release, no questions (upload --yes)%s" % (C["b"] + C["m"], C["0"]))
+    fresh_start(load_conf(os.path.join(HERE, "release.conf")))
     conf = load_conf(os.path.join(HERE, "release.conf"))
-    fresh_start(conf)
-    days = int(conf.get("CHANGELOG_DAYS") or 4)
-    builds = find_builds(device)
     newest = {}
-    for d, p_ in builds:
+    for d, p_ in find_builds(device):
         newest.setdefault(d, p_)
     mine = (conf.get("MY_DEVICES") or "").split()
     targets = [device] if device else ([d for d in newest if d in mine] if mine else list(newest)[:1])
@@ -2739,108 +2809,13 @@ def auto(device=None):
     if not targets:
         guide("build", "No build of %s in out/." % (device or ", ".join(mine) or "your phones"))
         raise Fail("nothing to release")
-    print(" %s" % ", ".join("%s: %s" % (d, os.path.basename(newest[d])) for d in targets))
-
-    print("\n %sChecks%s" % (C["b"], C["0"]))
-    problems = []
-
-    def check(ok, good, bad, topic_=None):
-        tick(ok, good, bad)
-        if not ok:
-            problems.append((bad, topic_))
-
-    name, email = _git(REPO, "config", "user.name").strip(), _git(REPO, "config", "user.email").strip()
-    check(bool(name and email), "commits as %s <%s>" % (name, email), "git doesn't know your name and email", "git")
-    branch = conf.get("OTA_BRANCH", "17")
-    pr_mode = False
-    if can_push_ota(conf)[0]:
-        tick(True, "can push to GitHub (OTA, branch %s)" % branch)
-    else:
-        gh_ok, who = gh_status()
-        check(gh_ok, "no push access to Alch3myOS/OTA: the release goes to a pull request from your fork (%s)" % who,
-              "no push access to Alch3myOS/OTA, and %s for a pull request (upload --setup sets it up)" % who,
-              "gitpush")
-        pr_mode = gh_ok
-    seen = {}
     for d in targets:
-        host = hosts.host_of(conf, d)
-        if host == "manual":
-            check(False, "", "%s uploads by hand, which needs you to paste links: run upload (the menu)" % d, "manual")
-            continue
-        key = (host, conf_for(conf, "SF_USER", d), hosts.remote(conf, d), hosts.where(conf, d, "x").split(":")[0])
-        if key not in seen:
-            seen[key] = hosts.check(conf, d)
-            check(seen[key][0], seen[key][1], seen[key][1], host)
-        try:
-            old = json.loads(read(os.path.join(REPO, "builds", build_variant(os.path.dirname(newest[d])), d + ".json"))).get("response", [])
-        except (OSError, ValueError):
-            old = []
-        cur = next((e for e in old if e.get("filename") != os.path.basename(newest[d])), None)
-        if cur:
-            check(zip_timestamp(newest[d]) > cur.get("timestamp", 0), "%s: newer than what phones have" % d,
-                  "%s: not newer than what phones have (%s)" % (d, cur.get("filename", "?")), "build")
-    tconf = tgpost.settings()
-    if github_posts(conf):
-        tick(True, "Telegram: GitHub posts it when the push lands")
-        post = False
-    elif pr_mode:
-        tick(True, "Telegram: nothing now; it's posted once the pull request is merged and pushed")
-        post = False
-    else:
-        post = bool(tconf.get("TG_TOKEN") and tgpost.targets_for(tconf, targets[0]))
-        tick(True, "Telegram: posts to %s" % ", ".join(tgpost.targets_for(tconf, targets[0])) if post
-             else "Telegram: not set up, so no post (upload --setup sets it up)")
-    if problems:
-        for why, t in problems:
-            if t in GUIDES:
-                guide(t, why)
-        raise Fail("nothing was uploaded or changed. Fix the above, then upload --yes again")
-
-    versions = []
-    for d in targets:
-        rom, out_dir = newest[d], os.path.dirname(newest[d])
-        m = NAME_RE.match(os.path.basename(rom))
-        version = m.group("version") if m else conf.get("VERSION", "")
-        versions.append(version)
-        print("\n %s━━ %s (%s) ━━%s" % (C["b"], device_facts(d)["model"], d, C["0"]))
-        boot_zip = None
-        if payload_boot_images(rom):
-            boot_zip = make_boot_zip(rom, boot_zip_name(conf, d, version, rom))
-        published = published_instructions(d)
-        instr = os.path.join(out_dir, d + "-instructions.md")
-        if published:
-            shutil.copy(published, instr)
-        else:
-            with open(instr, "w", encoding="utf-8") as f:
-                f.write(generate_website_instructions(rom, d, version, resolve_imgs_upload_choice(None, conf, d),
-                                                      conf_for(conf, "INSTALL_NOTE", d), conf,
-                                                      os.path.basename(boot_zip) if boot_zip else None))
-        dev_dir = next((x for x in sorted(glob.glob(os.path.join(TOP, "device", "*", d))) if os.path.isdir(x)), None)
-        src_l, dev_l, other_l = split_notes(make_notes(TOP, d, days, os.path.relpath(dev_dir, TOP) if dev_dir else None)[0])
-        shared = release_source(version, days)
-        if shared:
-            src_l = shared[1]
-            print(" %s✔ Source changes from changelogs/source.txt (%s)%s" % (C["g"], shared[0] or "no title", C["0"]))
-        notes = []
-        for part, lines in (("source", src_l), ("device", dev_l or other_l)):
-            p_ = os.path.join(out_dir, "%s-%s-notes.txt" % (d, part))
-            with open(p_, "w", encoding="utf-8") as f:
-                f.write("\n".join(lines).strip() + "\n" if lines else "")
-            notes += (["--%s-notes" % part, p_] if lines else [])
-        if shared:
-            notes += ["--source-title=" + shared[0]]
-        args = [rom, "--device", d, "--variant", build_variant(out_dir), "--upload", "--instructions", instr,
-                "--commit", "--imgs-mode", resolve_imgs_upload_choice(None, conf, d)] + \
-            (["--quiet-end"] if pr_mode else ["--push"]) + \
-            (["--boot-zip", boot_zip] if boot_zip else []) + \
-            (notes or ["--changelog-text", ""]) + (["--post"] if post else []) + \
-            (["--sf-user", conf["SF_USER"]] if conf.get("SF_USER") else [])
-        main(args)
-    if pr_mode:
-        print()
-        return sync_fork_and_push_pr(REPO, targets[0], versions[-1] if versions else None,
-                                     auto_open=True, devices=targets)
-    return 0
+        if hosts.host_of(conf, d) == "manual":
+            raise Fail("%s uploads by hand, which needs you to paste links: run upload" % d)
+    plan = Plan(conf, [(d, newest[d]) for d in targets])
+    show_plan(plan, plan.checks())
+    ready(plan, asking=False)
+    return release(plan)
 
 
 def post_check(mode, device=None):
@@ -2861,16 +2836,56 @@ def post_check(mode, device=None):
     return tgpost.main([mode, device])
 
 
+def help_text():
+    lines = read(os.path.abspath(__file__)).splitlines()
+    first = next(i for i, l in enumerate(lines) if l.startswith("#   upload [phone]"))
+    print()
+    for l in lines[first:]:
+        if not l.startswith("#   upload"):
+            break
+        print(" " + l[3:])
+    print("\n Type ? at any question for help with it. The whole guide: vendor/OTA/README.md")
+    return 0
+
+
+COMMANDS = ("undo", "verify", "status", "add", "check", "test", "help")
+
+
+def run(argv):
+    """What was typed after upload."""
+    words = [a.lower() for a in argv if not a.startswith("-")]
+    flags = [a for a in argv if a.startswith("-")]
+    zips = any(a.endswith(".zip") for a in argv)
+    if not zips and flags in (["--testers"], ["--public"]) and len(words) < 2:
+        if flags == ["--testers"]:
+            return menu(words, then="t")
+        import releases
+        return releases.public(words[0] if words else None)
+    if flags[:1] in (["--yes"], ["-y"]) and len(argv) <= 2 and not zips:
+        return auto(words[0] if words else None)
+    if words[:1] == ["help"]:
+        return help_text()
+    if words[:1] and words[0] in ("check", "test") and not flags:
+        return post_check(words[0], words[1] if len(words) > 1 else None)
+    if words[:1] and words[0] in ("undo", "verify", "status", "add") and not zips:
+        import releases
+        who = words[1] if len(words) > 1 else None
+        if words[0] == "status":
+            return releases.status(flags)
+        return {"undo": releases.undo, "verify": releases.verify_command, "add": releases.add_phone}[words[0]](who)
+    if not flags and not zips and len(words) < 2:
+        if words and not find_builds(words[0]):
+            import difflib
+            close = difflib.get_close_matches(words[0], COMMANDS, 1)
+            if close:
+                raise Fail("no phone or command called %s. Did you mean: upload %s" % (words[0], close[0]))
+        return menu(words)
+    return main(argv)
+
+
 if __name__ == "__main__":
-    argv = sys.argv[1:]
     try:
-        if argv and argv[0] in ("--yes", "-y"):
-            sys.exit(auto(argv[1].lower() if len(argv) > 1 else None))
-        if argv and argv[0] in ("check", "test"):
-            sys.exit(post_check(argv[0], argv[1] if len(argv) > 1 else None))
-        if not argv or (len(argv) == 1 and not argv[0].startswith("-") and not argv[0].endswith(".zip")):
-            sys.exit(menu(argv))
-        sys.exit(main(argv))
+        sys.exit(run(sys.argv[1:]))
     except KeyboardInterrupt:
         print("\n Cancelled.")
         sys.exit(130)

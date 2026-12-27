@@ -113,7 +113,15 @@ def remote_dir(project, folder):
     return "%s/%s" % (base, clean) if clean else base
 
 
-def tree(project, folder, names):
+def branches(names, sub="", sub_names=(), pad="   "):
+    """Files as branches, with a folder of its own (sub) for some of them at the end."""
+    out = ["%s%s %s" % (pad, "└─" if i == len(names) - 1 and not sub_names else "├─", n) for i, n in enumerate(names)]
+    if sub_names:
+        out += ["%s└─ %s%s/%s" % (pad, B, sub, R)] + branches(sub_names, pad=pad + "   ")
+    return out
+
+
+def tree(project, folder, names, sub="", sub_names=()):
     """The folder plan, as a little tree."""
     parts = [p for p in folder.strip("/").split("/") if p]
     out = ["   %ssourceforge.net/projects/%s/files/%s" % (DIM, project, R)]
@@ -121,9 +129,7 @@ def tree(project, folder, names):
     for p in parts:
         out.append("%s└─ %s%s/%s" % (pad, B, p, R))
         pad += "   "
-    for i, n in enumerate(names):
-        out.append("%s%s %s" % (pad, "└─" if i == len(names) - 1 else "├─", n))
-    return out
+    return out + branches(names, sub, sub_names, pad)
 
 
 def ensure_folders(user, project, folder, quiet=False):
@@ -188,16 +194,48 @@ def check_project(user, project):
     return True, "%s can upload to %s" % (user, project)
 
 
-def verify(user, project, folder, files):
-    """Checks every file is on SourceForge at its full size. Returns a list of problems."""
+def listing(user, project, folder):
+    """{name: size} of the files in a folder, or None when it can't be listed (or isn't there)."""
     r = _sftp(user, 'ls -l "%s"\n' % remote_dir(project, folder), 90, retries=2)
     if r is None or r.returncode != 0:
         return None
     sizes = {}
     for line in r.stdout.splitlines():
         parts = line.split(None, 8)
-        if len(parts) == 9 and parts[4].isdigit():
+        if len(parts) == 9 and parts[0].startswith("-") and parts[4].isdigit():
             sizes[os.path.basename(parts[8].strip())] = int(parts[4])
+    return sizes
+
+
+def move(user, project, src, dst, names):
+    """Moves files from one folder to another on SourceForge, without sending them again.
+    Raises UploadError. What was moved before is left alone."""
+    ok, why = ensure_folders(user, project, dst)
+    if not ok:
+        raise UploadError("couldn't make %s/ on SourceForge: %s" % (dst, why))
+    old, new = listing(user, project, src) or {}, listing(user, project, dst) or {}
+    todo = [n for n in names if n in old]
+    lost = [n for n in names if n not in old and n not in new]
+    if lost:
+        raise UploadError("%s isn't in %s/ on SourceForge" % (", ".join(lost), src))
+    a, b = remote_dir(project, src), remote_dir(project, dst)
+    batch = "".join(('rm "%s/%s"\n' % (b, n) if n in new else "") + 'rename "%s/%s" "%s/%s"\n' % (a, n, b, n)
+                    for n in todo)
+    if todo:
+        r = _sftp(user, batch, 120, retries=0)
+        now = listing(user, project, dst) or {}
+        bad = [n for n in todo if now.get(n) != old[n]]
+        if bad:
+            raise UploadError("SourceForge didn't move %s: %s" % (
+                ", ".join(bad), reason(r.stderr, "no answer") if r is not None else "no answer"))
+    _sftp(user, '-rmdir "%s"\n' % a, 60, retries=0)
+
+
+def verify(user, project, folder, files):
+    """Checks every file is on SourceForge at its full size. Returns a list of problems."""
+    sizes = listing(user, project, folder)
+    if sizes is None:
+        return None
     problems = []
     for f in files:
         n, want = os.path.basename(f), os.path.getsize(f)
