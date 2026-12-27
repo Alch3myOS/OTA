@@ -1,0 +1,7 @@
+December 27, 2026
+=================================
+• First official release of Alch3myOS
+• Android 17, based on LineageOS 24
+• December 2026 security patch
+• Google apps included, updates over the air
+• Play Integrity Fix and TrickyStore built in, no root needed
