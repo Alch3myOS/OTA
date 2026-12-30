@@ -5,16 +5,16 @@
       "maintainer": "Pyrtle93",
       "version": "1.1",
       "buildtype": "OFFICIAL",
-      "filename": "Alch3myOS-1.1-kodiak-OFFICIAL-20261227-1438.zip",
-      "size": 4299167000,
-      "timestamp": 1798400012,
-      "download": "https://sourceforge.net/projects/alch3myos/files/kodiak/Alch3myOS-1.1-kodiak-OFFICIAL-20261227-1438.zip/download",
-      "recovery": "https://sourceforge.net/projects/alch3myos/files/kodiak/",
+      "filename": "Alch3myOS-1.1-kodiak-OFFICIAL-20261230-1254.zip",
+      "size": 4299369943,
+      "timestamp": 1798652938,
+      "download": "https://sourceforge.net/projects/alch3myos/files/1.1/Alch3myOS-1.1-kodiak-OFFICIAL-20261230-1254.zip/download",
+      "recovery": "https://sourceforge.net/projects/alch3myos/files/1.1/IMGs/",
       "telegram": "https://t.me/Alch3myDiscussion",
-      "forum": "",
-      "paypal": "",
-      "md5": "5778dceab1325c856a2dd030cf8678ef",
-      "sha256": "2492bad4d014e6746fc07a584b5e1e78e7992e154597255ea2714b96ae7bece1"
+      "forum": "https://xdaforums.com/t/pixel-11pro-11proxl-alch3myos-android17-1-1-12-28-2026.4815413/",
+      "paypal": "paypal.me/Pyrtle93",
+      "md5": "00329ed6efb74c2e3e9982d3bc9d6bcc",
+      "sha256": "c21d4706e8dd4e162bf88a4b9dc2cee7e81f305a78f3c53a0cd5cb9c200b8c38"
     }
   ]
 }

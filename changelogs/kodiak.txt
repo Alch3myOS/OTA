@@ -1,3 +1,8 @@
+December 30, 2026
+=================
+Device changes:
+• Nothing just for this phone this time. The source changelog has what's new for every phone.
+
 December 27, 2026
 =================
 Source changes:
