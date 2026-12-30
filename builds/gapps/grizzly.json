@@ -5,16 +5,16 @@
       "maintainer": "Pyrtle93",
       "version": "1.1",
       "buildtype": "OFFICIAL",
-      "filename": "Alch3myOS-1.1-grizzly-OFFICIAL-20261227-1331.zip",
-      "size": 4291526202,
-      "timestamp": 1798395961,
-      "download": "https://sourceforge.net/projects/alch3myos/files/grizzly/Alch3myOS-1.1-grizzly-OFFICIAL-20261227-1331.zip/download",
-      "recovery": "https://sourceforge.net/projects/alch3myos/files/grizzly/",
+      "filename": "Alch3myOS-1.1-grizzly-OFFICIAL-20261230-1046.zip",
+      "size": 4291749215,
+      "timestamp": 1798645294,
+      "download": "https://sourceforge.net/projects/alch3myos/files/grizzly/1.1/Alch3myOS-1.1-grizzly-OFFICIAL-20261230-1046.zip/download",
+      "recovery": "https://sourceforge.net/projects/alch3myos/files/grizzly/1.1/IMGs/",
       "telegram": "https://t.me/Alch3myDiscussion",
-      "forum": "",
-      "paypal": "",
-      "md5": "824162f147d0b0a5c5965ae318bb91dd",
-      "sha256": "1a51ada28942fada8e8cf0e7c6ec3e07ca132e7ea4626ddb0794900152482c3b"
+      "forum": "https://xdaforums.com/t/pixel-11pro-11proxl-alch3myos-android17-1-1-12-28-2026.4815413/",
+      "paypal": "paypal.me/Pyrtle93",
+      "md5": "987d4104fd1a2b9260a89669851496e8",
+      "sha256": "d61e9dae6dd098a62b838a85c0f0a57d6b1ccc52171f0d9c6818271e51f4b87b"
     }
   ]
 }
