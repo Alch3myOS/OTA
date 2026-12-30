@@ -1,20 +1,20 @@
 {
   "response": [
     {
-      "maintainer": "Libra420T",
       "device": "akita",
-      "filename": "Alch3myOS-1.0-akita-OFFICIAL-20260819-1640.zip",
-      "download": "https://sourceforge.net/projects/libra420t-alch3my/files/akita/1.0/Alch3myOS-1.0-akita-OFFICIAL-20260819-1640.zip/download",
-      "timestamp": 1787171708,
-      "md5": "d78518b206a92b82980f58a66407aef4",
-      "sha256": "dc4ebb51777308843f4d3d9697401fcd346b7f00f72f91e55f1160b18ad96354",
-      "size": 3345196678,
-      "version": "1.0",
+      "maintainer": "Libra420T",
+      "version": "1.1",
       "buildtype": "OFFICIAL",
-      "paypal": "https://paypal.me/ryantf420",
-      "telegram": "https://t.me/LibraAlch3my",
+      "filename": "Alch3myOS-1.1-akita-OFFICIAL-20261229-1306.zip",
+      "size": 3611250896,
+      "timestamp": 1798565894,
+      "md5": "0047dff4f54d22b61bd1640d39e58cf6",
+      "sha256": "e3c089d5e7510464bfe6d76750ec060da08a82db9a3d17eafd9eb45394f7ab0a",
+      "download": "https://sourceforge.net/projects/alch3myos/files/akita/1.1/Alch3myOS-1.1-akita-OFFICIAL-20261229-1306.zip/download",
+      "recovery": "https://sourceforge.net/projects/alch3myos/files/akita/1.1/IMGs/",
+      "telegram": "https://t.me/Alch3myDiscussion",
       "forum": "",
-      "recovery": ""
+      "paypal": "https://paypal.me/ryantf420"
     }
   ]
 }

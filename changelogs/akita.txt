@@ -1,0 +1,7 @@
+December 29, 2026
+=================
+Device changes:
+• First official release of Alch3myOS
+• August firmware
+• December security
+• Pixel exclusives all working
