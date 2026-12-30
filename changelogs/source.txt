@@ -1,3 +1,18 @@
+December 30, 2026
+=================================
+• Fix random reboots caused by NPEs
+• Added customizable Lockscreen PIN & Pattern Bouncer styling (shapes, colors, press glow & live blur)
+• Expanded LookPresets to 8 sections with checkbox randomizer and Auto Day / Night Look switching
+• Themed SystemUI dialogs (QS, Media Output, Power Menu) and fixed unthemed notification rows, bundle headers & duplicate Heads-Up / Dynamic Island popups
+• Refined Recall Recents (smoother layouts, fixed blank screen on dismiss, disabled by default with inverted swipe on by default)
+• Certified Play Store out of the box by defaulting Play Store fingerprint spoofing to the active DroidGuard fingerprint
+• Fixed the wake/unlock infinite vibration loop and SystemUI freeze ANR in Doze triggers
+• Fixed SystemUI crashes during LookPresets randomization, bouncy sliders, power menu & background notification inflation
+• Fixed PIN & Pattern style settings crash and offloaded heavy LookPresets actions off the UI thread with cached thumbnails
+• Optimized battery and smoothness: paused animated Lottie clocks on AOD, minute-aligned Analog/Word clock ticks, gated hidden QS media player animations, and cached Settings styles for faster scrolling
+• Placed About phone at the bottom across all Settings homepage styles, added Music Ticker position options, and improved Settings live descriptions & Dynamic Island organization
+• Improved idle power behavior for Wireless Debugging and minimum display refresh rate
+
 December 27, 2026
 =================================
 • First official release of Alch3myOS
