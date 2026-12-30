@@ -1,20 +1,20 @@
 {
   "response": [
     {
-      "maintainer": "Libra420T",
       "device": "husky",
-      "filename": "Alch3myOS-1.0-husky-OFFICIAL-20260819-1539.zip",
-      "download": "https://sourceforge.net/projects/libra420t-alch3my/files/husky/1.0/Alch3myOS-1.0-husky-OFFICIAL-20260819-1539.zip/download",
-      "timestamp": 1787168122,
-      "md5": "9d3899ea047efccd2ebe07cedf707f05",
-      "sha256": "d93535641f15170f03e4e7e5d3e3e7ebe197231ad3e47761bc34cdd2bc3a9370",
-      "size": 3362183583,
-      "version": "1.0",
+      "maintainer": "Alch3myOS",
+      "version": "1.1",
       "buildtype": "OFFICIAL",
-      "paypal": "https://paypal.me/ryantf420",
-      "telegram": "https://t.me/LibraAlch3my",
+      "filename": "Alch3myOS-1.1-husky-OFFICIAL-20261229-1013.zip",
+      "size": 3617853411,
+      "timestamp": 1798556022,
+      "md5": "c25d2448163ce639f886be429684f21b",
+      "sha256": "fbb7d1949c4afd4cf14ee89091cb92c9d0c54bd7b1ec35e0c760d5531bd75935",
+      "download": "https://sourceforge.net/projects/alch3myos/files/husky/1.1/Alch3myOS-1.1-husky-OFFICIAL-20261229-1013.zip/download",
+      "recovery": "https://sourceforge.net/projects/alch3myos/files/husky/1.1/IMGs/",
+      "telegram": "https://t.me/Alch3myDiscussion",
       "forum": "",
-      "recovery": ""
+      "paypal": "https://paypal.me/ryantf420"
     }
   ]
 }
