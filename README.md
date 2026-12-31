@@ -147,6 +147,9 @@ The Alch3myOS project at sourceforge.net/projects/alch3myos.
 - **Setup:** asks your SourceForge username and the folder (default `{device}/{version}`). If you
   have no SSH key it offers to make one, then shows the key: paste it at SourceForge >
   Account > SSH Settings.
+- **Every phone has a folder of its own**, and its files always go inside it: a folder without
+  `{device}`, like `{version}` or `beta`, means `{device}/{version}` or `{device}/beta`. Start it with
+  `/` if you really want one in the project's home (`/beta`).
 - **Uploads with** rsync (it resumes a dropped upload) or scp. Missing folders are made first,
   and each file is checked for its full size afterwards.
 
@@ -169,7 +172,8 @@ Any server you can SSH into without a password, which also serves the folder on 
 
 - **You need:** an SSH key login (`ssh-copy-id you@yourserver`), and a web address for the folder.
 - **Setup:** asks where to upload (`you@yourserver:/var/www/files/{device}/{version}`) and its web
-  address (`https://files.example.com/{device}/{version}`).
+  address (`https://files.example.com/{device}/{version}`). Pick another folder for a release, and its
+  links follow.
 - **Uploads with** rsync or scp, then checks each file's size on the server.
 
 ### By hand
@@ -221,16 +225,17 @@ One screen shows the whole release, filled in from your setup and the phone's la
 ```
  ⚗  Alch3myOS release
 
-  1  Phone          Pixel 11 Pro (grizzly)
+  1  Phone          Pixel 11 Pro (grizzly)  also built: kodiak
   2  Build          Alch3myOS-1.2-grizzly-OFFICIAL-20270103-1200.zip  4.3 GB, 12 min ago
   3  Files          ROM + boot images, each on its own
-  4  Goes to        sourceforge.net/projects/alch3myos/files/grizzly/  boot-images-1.2/ for the .img files
+  4  Goes to        sourceforge.net/projects/alch3myos/files/grizzly/1.2/  boot-images-1.2/ for the .img files
   5  What's new     3 changes for the Pixel 11 Pro
-  6  Install steps  Standard, written for this build
+  6  Install steps  The website's stay as they are
   7  Telegram       GitHub posts it to @Alch3myOS
   8  Updater links  Telegram group
 
      Source changes: 5 from changelogs/source.txt (January 3, 2027)
+     It changes only: builds/gapps/grizzly.json, changelogs/grizzly.txt
 
   ✔ Newer than the build phones have now (1.1)
   ✔ SourceForge login works (you@frs.sourceforge.net)
@@ -240,9 +245,13 @@ One screen shows the whole release, filled in from your setup and the phone's la
   d dry run   ? help   q quit
 ```
 
-**Enter** uploads the files with a progress bar, writes the JSON, changelog and flashing steps,
-commits, pushes, and then looks whether it's [really out](#is-it-really-out). Phones see it in
-Settings > System > Updater within a few minutes.
+It starts with the phone this terminal builds (`lunch`) when that build isn't out yet, and with the
+newest zip in `out/` otherwise.
+
+**Enter** uploads the files with a progress bar, writes the JSON, commits, pushes, and then looks
+whether it's [really out](#is-it-really-out). Phones see it in Settings > System > Updater within a few
+minutes. The changelog and the install steps are only written when there's something new in them. "It
+changes only" lists the files.
 
 **A number** changes that line, and you come back to the screen:
 
@@ -254,14 +263,17 @@ Settings > System > Updater within a few minutes.
    `recovery`: the ones the phone has) are taken out of the ROM zip itself, so they're the
    release-signed ones. Separate files go in a folder of their own inside the phone's (`IMGS_FOLDER`,
    `boot-images-1.2`), so its page is just the ROMs; on SourceForge the **IMGs** button opens that folder.
-4. **Goes to:** another folder this time (`f`), another folder for the `.img` files (`i`), another
-   place (`h`), or check the login and make the folders now (`c`).
-5. **What's new:** only this phone's own changes. See [Changelogs](#changelogs).
-6. **Install steps:** the standard ones, the website's as they are, or edit them. Steps someone changed by
-   hand are kept, with this build's file name in them. See [Flashing instructions](#flashing-instructions).
+4. **Goes to:** shows what lands where, and the folders the phone has already. Pick one by its number,
+   or type the name of a new one (`beta`, `beta/{version}`): it's made in the phone's own folder, or in
+   the project's home with a `/` in front. `s` keeps it that way for every release. Also: another folder
+   for the `.img` files (`i`), another place (`h`), or check the login and make the folders now (`c`).
+5. **What's new:** only this phone's own changes. None? Then its changelog stays as it is. See
+   [Changelogs](#changelogs).
+6. **Install steps:** the website's stay as they are unless you say so: write them again for this build,
+   edit them, or remove them. See [Flashing instructions](#flashing-instructions).
 7. **Telegram:** shows the real post for this build.
 8. **Updater links:** the buttons under the update (Telegram group, forum, donations), for one
-   phone or every phone. They're saved for next time.
+   phone or every phone. They're saved for next time. `https://` can be left out: it's added.
 
 **A letter** does something else than releasing: `t` [testers first](#testers-first), `u` only uploads the
 files, `o` only tells the phones (the files are online already), `d` a dry run that shows every step
@@ -305,7 +317,7 @@ Only the project leads push to this repo. Everyone else releases through a pull 
    install it (`sudo apt install gh`), signs you in (`gh auth login`) and lets git push with that
    login. `upload --doctor` shows "releases go to pull requests from your fork" when it's ready.
 2. **Each release:** run `upload` (or `upload --yes`) as usual. It uploads your files and writes the
-   Updater JSON, changelog and flashing steps like for everyone, then forks Alch3myOS/OTA to your
+   same files as for everyone, then forks Alch3myOS/OTA to your
    account (once), pushes the release to a `release/<phone>-<version>` branch there, and opens the
    pull request with the template filled in. Your own `vendor/OTA` branch doesn't change.
 3. **Then:** the pull request is checked automatically (every JSON loads, the build is newer than
@@ -322,9 +334,12 @@ address (a `repo sync` checkout calls it `gh`, a clone `origin`).
 ### Running it again
 
 Each build remembers what's done (in `~/.config/alch3my/release_state/`). If something stopped
-halfway, run `upload` again: files that already went up to the same place aren't sent again, and
+halfway, run `upload` again: files that already went up aren't sent again, and
 a release that was posted to Telegram isn't posted twice. `--reupload` and `--repost` do them
 anyway.
+
+Did they land in the wrong folder? Pick the right one with `4` and release again: they're moved there. On
+SourceForge that also works for a zip that got into the project's home or the phone's folder some other way.
 
 ### Before your first release
 
@@ -405,7 +420,8 @@ Each release has two parts, and `upload` only ever writes the second:
 - **Source changes:** what changed for every phone. The project leads write them by hand in
   `changelogs/source.txt`. Nothing makes them automatically, and `upload` never changes the file.
 - **Device changes:** that phone's own (device tree, kernel, vendor). They're all that's in
-  `changelogs/<device>.txt`, which is what the phone's Updater shows.
+  `changelogs/<device>.txt`, which is what the phone's Updater shows. A release without any adds nothing
+  there; the release's commit says so (`Device changelog: none`), so the Telegram post leaves them out too.
 
 `upload` gets the newest `source.txt` from GitHub, shows what it found under the screen, and gives the
 phone's own entry the same title. The website and the Telegram post put the two together by that title.
@@ -424,8 +440,8 @@ newest entry goes with the version being released, unless phones went out with i
 already. Nothing there for this version yet? `upload` says so and asks before it releases without them.
 
 **This phone's changes** (5 on the screen) start with the last few days of commits in its own repos: device
-tree, kernel and vendor (`CHANGELOG_DAYS`, default 4). Merges, fixups, translation imports and
-repeats are left out, and so is everything outside those repos. You can:
+tree, kernel and vendor (`CHANGELOG_DAYS`, default 4). Merges, fixups, translation imports, repeats and
+what its last entry has already are left out, and so is everything outside those repos. You can:
 
 - `Enter`: use them
 - `e`: edit them in your editor
@@ -451,12 +467,19 @@ The Telegram post's **Changelog** button goes there too.
 
 `instructions/<device>.md` is what the website's flashing page shows for that phone
 (`alch3myos.github.io/install.html?device=grizzly`). With `SF_UPLOAD_README=yes` it also goes up
-next to the files on SourceForge as their README. `upload` offers standard steps (clean install
-from stock, and updating), written for that phone and its stock build: the `fastboot` lines are the
-partition images the ROM zip's payload really has, and the IMGs step matches how they were
-uploaded (unzip the zip, or download the `.img` files). `INSTALL_NOTE_<device>` adds a note at the
-end. Choose "Edit them" to change them; they're plain Markdown. Steps that were changed by hand stay
-as they are from then on, with the new build's file name filled in.
+next to the files on SourceForge as their README.
+
+A release leaves them alone: the page puts the newest build's file name in them by itself, and a phone
+without any shows the website's standard steps. `6` on the screen changes that:
+
+- **Write them for this build:** clean install from stock, and updating, for that phone and its stock
+  build. The `fastboot` lines are the partition images the ROM zip's payload really has, and the IMGs step
+  matches how they were uploaded (unzip the zip, or download the `.img` files). `INSTALL_NOTE_<device>`
+  adds a note at the end.
+- **Edit them:** plain Markdown, in your editor.
+- **Remove them:** the page goes back to the standard ones.
+
+Do they name another stock build than this ROM is based on, or not every image it has? The screen says so.
 
 ---
 
@@ -631,7 +654,7 @@ Two files. Later lines win, and `KEY_<device>` wins over `KEY` for one phone.
 |---|---|
 | `MY_DEVICES` | your phones |
 | `UPLOAD_HOST` (`_<device>`) | `sourceforge`, `rclone`, `server` or `manual` |
-| `SF_USER`, `SF_PATH` | your SourceForge username, the folder |
+| `SF_USER`, `SF_PATH` | your SourceForge username, the folder inside the phone's own (`{device}/{version}`; `/` in front: from the project's home) |
 | `RCLONE_REMOTE`, `RCLONE_PATH` | the rclone remote (`gdrive:`), the folder |
 | `SERVER_DEST`, `SERVER_URL` | where to upload (`you@host:/path`), its web address |
 | `UPLOAD_TOOL` | `rsync` or `scp` (default: rsync if you have it) |
@@ -664,7 +687,7 @@ python3 vendor/OTA/tools/publish.py out/target/product/grizzly/Alch3myOS-1.2-gri
 | `--device-notes FILE` | this phone's changes from their own file |
 | `--git-changelog SRC` | make them from the last `CHANGELOG_DAYS` days of the phone's own commits in the tree `SRC` |
 | `--instructions FILE` | the flashing steps (Markdown) |
-| `--where FOLDER` | another folder on the host, this time |
+| `--where FOLDER` | another folder on the host, this time. On SourceForge it's inside the phone's own, unless it starts with `/` |
 | `--commit` / `--push` | commit, or commit and push, this repo |
 | `--post` | post to Telegram |
 | `--out DIR` | write the results to `DIR` and change nothing here |
@@ -689,6 +712,8 @@ the header of `tools/telegram.py` describes the file.
 | `vendor/OTA has changes that aren't committed` | `git -C vendor/OTA status`: commit or undo them, then run upload again |
 | `… clash with Alch3myOS/OTA's latest` | an older release commit of yours that was never pushed: `git -C vendor/OTA log`, then drop it |
 | `Already uploaded on …` | it went up in an earlier run; `--reupload` sends it again |
+| `…'s files go to …, outside its own folder` | `4` on the screen: pick or type the right one, `s` keeps it. Files that are up already get moved |
+| `must be a whole link, with https://` | a link in `builds/…/<device>.json` without `https://` closes the Updater when it's tapped: `8` on the screen, or fix the file |
 | `can't open the alch3myos project's files` | ask the project admin to add your SourceForge account (Admin > User Permissions) |
 | `SourceForge login failed` | the message says why and what to do. Usually: SF_USER must be your SourceForge username, not your email; the key on SourceForge > Account > SSH Settings must be this computer's; a key with a passphrase needs `ssh-add` first; a key added a few minutes ago may not work yet. To see the whole answer: `echo pwd \| sftp -v -b - USER@frs.sourceforge.net` |
 | `… can't make public download links` | that rclone remote can't share; use Drive, OneDrive, Dropbox, MEGA or pCloud |
@@ -731,8 +756,9 @@ source) downloads the phone's device tree, kernel and vendor files.
 
 The "Release pull request check" on it says whether every JSON loads, the build is newer than
 what phones have, and the links download; a warning means it changes more than builds/,
-changelogs/ and instructions/, or that it touches `changelogs/source.txt`, which only you write. Merge
-it, and phones get the update and GitHub posts it.
+changelogs/ and instructions/, that it touches `changelogs/source.txt`, which only you write, or that it
+names another maintainer than `tools/release.conf`, or a folder that isn't the phone's. Merge it, and
+phones get the update and GitHub posts it.
 
 **Changing the look of every post**
 

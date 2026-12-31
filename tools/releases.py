@@ -208,10 +208,11 @@ def public(device=None):
     P = plan.ph[d]
     pub.set_files(conf, d, P, t["files"])
     plan.where()
-    P["folder"], P["imgs_sub"], P["steps"] = t["folder"], t["imgs_sub"], t["steps"]
+    P["folder"], P["imgs_sub"] = t["folder"], t["imgs_sub"]
+    P["steps"] = t["steps"] if t["steps"] in pub.STEPS else "keep" if t["steps"] in (1, 3) else "edited"
     with open(P["dev_file"], "w", encoding="utf-8") as f:
         f.write(t["notes"])
-    if t.get("instr"):
+    if P["steps"] != "keep" and t.get("instr") is not None:
         P["instr"] = os.path.join(P["out"], d + "-instructions.md")
         with open(P["instr"], "w", encoding="utf-8") as f:
             f.write(t["instr"])
@@ -301,6 +302,18 @@ def restore(path, commit, now_text):
     return True
 
 
+def changelog_notes(d, commit):
+    """The lines a release's commit has about its changelogs, for the commit that brings it back."""
+    if not commit:
+        return []
+    notes, path = tg.notes_in(git_out("log", "-1", "--format=%B", commit)), "changelogs/%s.txt" % d
+    if "Device changelog" not in notes:
+        top = tg.entries_in(git_out("show", "%s:%s" % (commit, path)))[:1]
+        own = path in git_out("show", "--name-only", "--format=", commit).split()
+        notes["Device changelog"] = top[0][0] if top and own else "none"
+    return ["%s: %s" % (k, notes[k]) for k in ("Source changelog", "Device changelog") if notes.get(k)]
+
+
 def undo(device=None):
     """`upload undo`: a phone goes back to the build it had before its last release. Run again, the
     release comes back."""
@@ -379,9 +392,7 @@ def undo(device=None):
     body = ["%s: %s" % ("Put back" if back else "Pulled back", build.get("filename"))]
     if reason:
         body.append("Reason: " + reason)
-    src = tg.notes_in(git_out("log", "-1", "--format=%B", ch["commit"] + "^", "--", path)).get("Source changelog")
-    if src:
-        body.append("Source changelog: " + src)
+    body += changelog_notes(d, git_out("log", "-1", "--format=%H", ch["commit"] + "^", "--", path).strip())
     for cmd in (["add"] + changed, ["commit", "-q", "-m", title, "-m", "\n".join(body)]):
         r = subprocess.run(["git", "-C", REPO] + cmd, capture_output=True, text=True)
         if r.returncode != 0:
@@ -511,7 +522,7 @@ def check_website(conf, d, e, variant):
     mine = tg.changelog_entries(os.path.join(REPO, "changelogs", d + ".txt"))[:1]
     code, text = fetch(online(conf, "changelogs/%s.txt" % d))
     title = mine[0][0] if mine else ""
-    if code != 200 or title and not text.lstrip("\n").startswith(title):
+    if title and (code != 200 or not text.lstrip("\n").startswith(title)):
         return False, "The website still has the old changelog"
     code, text = fetch(online(conf, "instructions/%s.md" % d))
     p = os.path.join(REPO, "instructions", d + ".md")

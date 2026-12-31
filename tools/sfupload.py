@@ -207,6 +207,34 @@ def listing(user, project, folder):
     return sizes
 
 
+def look(user, project, folder):
+    """([folders], [files], why) of a folder. why: "" when it could be seen, "new" when it isn't there."""
+    r = _sftp(user, 'ls -l "%s"\n' % remote_dir(project, folder), 45, retries=0)
+    if r is None:
+        return [], [], "SourceForge didn't answer"
+    if r.returncode != 0:
+        gone = re.search(r"(?i)not found|no such file", r.stderr or "")
+        return [], [], "new" if gone else reason(r.stderr, "it can't be opened")
+    found = {"d": [], "-": []}
+    for line in r.stdout.splitlines():
+        parts = line.split(None, 8)
+        if len(parts) == 9 and parts[0][0] in found:
+            found[parts[0][0]].append(os.path.basename(parts[8].strip()))
+    return found["d"], found["-"], ""
+
+
+def find(user, project, folders, name, size):
+    """The folders that have a file of this name and size, in the order given."""
+    paths = {f: remote_dir(project, "%s/%s" % (f, name) if f else name) for f in folders}
+    r = _sftp(user, "".join('-ls -l "%s"\n' % p for p in paths.values()), 45, retries=0)
+    there = []
+    for line in (r.stdout.splitlines() if r is not None else []):
+        parts = line.split(None, 8)
+        if len(parts) == 9 and parts[0].startswith("-") and parts[4] == str(size):
+            there.append("/" + parts[8].strip().lstrip("/"))
+    return [f for f, p in paths.items() if any(p.endswith(t) for t in there)]
+
+
 def move(user, project, src, dst, names):
     """Moves files from one folder to another on SourceForge, without sending them again.
     Raises UploadError. What was moved before is left alone."""

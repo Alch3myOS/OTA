@@ -20,7 +20,7 @@
 #      any rclone remote, your own server, or by hand (tools/hosts.py; `upload --setup`)
 #   3. writes builds/gapps/<device>.json in exactly the format packages/apps/Updater reads
 #      (every field it requires, valid JSON, newest build first)
-#   4. adds the phone's own changes to changelogs/<device>.txt
+#   4. adds the phone's own changes to changelogs/<device>.txt, when there are any
 #   5. optionally commits and pushes this repo        (--commit, --push)
 #   6. optionally posts the release to Telegram        (--post; tools/telegram.py, telegram/)
 #
@@ -30,6 +30,7 @@
 #                                    upload reads it and never changes it
 #   changelogs/<device>.txt          what that phone's Updater shows: only that phone's changes
 #   instructions/<device>.md         install steps: the website's Downloads page
+#   A release without changes of its own, or without new install steps, leaves those files alone.
 #
 # Options:
 #   --device NAME          if it can't be told from the file name
@@ -41,7 +42,8 @@
 #   --extra FILE           also upload this file next to the zip; repeatable
 #   --boot-zip FILE        the boot images zip: uploaded, and linked in the JSON ("recovery")
 #   --imgs-mode MODE       how it goes up: zip, extract (each .img) or both (IMGS_UPLOAD_MODE)
-#   --where FOLDER         the folder for this build on its host (default from your settings, e.g. {device}/{version})
+#   --where FOLDER         the folder for this build on its host (default from your settings, e.g. {device}/{version}).
+#                          On SourceForge it's inside the phone's own, unless it starts with /
 #   --changelog FILE       this phone's changes (a "Source changes:" part in it is left out)
 #   --changelog-text TEXT  same, inline
 #   --device-notes FILE    the same as --changelog
@@ -98,6 +100,7 @@ REPO = os.path.dirname(HERE)
 REQUIRED = {"timestamp": int, "filename": str, "size": int, "download": str, "version": str}
 REQUIRED_FULL = dict(REQUIRED, md5=str, maintainer=str, buildtype=str, forum=str, telegram=str, recovery=str, paypal=str)
 LINK_KEYS = ["telegram", "forum", "paypal"]
+WHOLE_LINK = re.compile(r"(https?|tg)://\S+$")
 LINK_LABELS = {"telegram": "Telegram group", "forum": "Forum / XDA thread", "paypal": "Donations (PayPal)"}
 NAME_RE = re.compile(r"^(?P<rom>[A-Za-z0-9]+)-(?P<version>\d+\.\d+(?:\.\d+)?)-(?P<device>[a-z0-9_]+)-"
                      r"(?P<type>[A-Za-z0-9]+)-(?P<date>\d{8})(?:-\d{4,6})?\.zip$")
@@ -397,26 +400,64 @@ def imgs_link(conf, device, version, folder, boot_zip, mode, planned=False, sub=
     return hosts.folder_link(conf, device, version, folder, sub)
 
 
-def upload_files(conf, device, folder, files, sub, key=None, again=False):
+def upload_files(conf, device, folder, files, sub, key=None, again=False, may_move=False):
     """Uploads a build's files, the .img ones into their own folder (sub). What's up already isn't
-    sent twice (key: the build's checkpoint). Raises HostError."""
+    sent twice (key: the build's checkpoint), and with may_move, what's in another folder is moved.
+    Raises HostError."""
     host = hosts.host_of(conf, device)
     imgs = [f for f in files if sub and f.endswith(".img")]
     done = {} if again or host == "manual" else load_checkpoint(key).get("uploaded") or {}
-    for part, where, fs in (("", folder, [f for f in files if f not in imgs]), ("imgs", hosts.under(folder, sub), imgs)):
+    parts = [("", folder, [f for f in files if f not in imgs]), ("imgs", hosts.under(folder, sub), imgs)]
+    if may_move and done.get("folder") not in (None, folder):
+        parts.reverse()
+    for part, where, fs in parts:
         if not fs:
             continue
         names = sorted(os.path.basename(f) for f in fs)
         was = done.get("imgs") or {} if part else done
-        if was.get("host", done.get("host")) == host and was.get("folder") == where and set(names) <= set(was.get("files") or []):
+        up_already = was.get("host", done.get("host")) == host and set(names) <= set(was.get("files") or [])
+        if up_already and was.get("folder") == where:
             print(" %s✔ Already uploaded on %s: %s (--reupload sends them again)%s" % (
                 C["g"], was.get("at", "?"), ", ".join(names), C["0"]))
             continue
-        hosts.upload(conf, device, where, fs)
+        if may_move:
+            rom = None if part else next((f for f in fs if NAME_RE.match(os.path.basename(f))), None)
+            stray = None if again or up_already or not rom else hosts.find_rom(conf, device, zip_info(rom).get("version", ""), where, rom)
+            if up_already or stray is not None:
+                src, mine = (was["folder"], names) if up_already else (stray, [os.path.basename(rom)])
+                print(" %s online already, in %s. Moving %s to %s/ ..." % (
+                    "They're" if len(mine) > 1 else "%s is" % mine[0], src + "/" if src else "the project's home",
+                    "them" if len(mine) > 1 else "it", where))
+                try:
+                    hosts.move(conf, device, src, where, mine)
+                    fs = [f for f in fs if os.path.basename(f) not in mine]
+                    print(" %s✔ Moved, so nothing is sent twice%s" % (C["g"], C["0"]))
+                except hosts.HostError as e:
+                    print(" %sThat didn't work (%s), so it's uploaded again%s" % (C["y"], e, C["0"]))
+        if fs:
+            hosts.upload(conf, device, where, fs)
+        if host != "manual":
+            forget_replaced(key, host, where, names)
         if host != "manual" and key:
             now = {"host": host, "folder": where, "files": names, "at": time.strftime("%Y-%m-%d %H:%M")}
             up = load_checkpoint(key).get("uploaded") or {}
             mark_checkpoint(key, "uploaded", dict(up, imgs=now) if part else dict(now, **({"imgs": up["imgs"]} if up.get("imgs") else {})))
+
+
+def forget_replaced(key, host, folder, names):
+    """Files with the same names (the .img ones) take the place of another build's in this folder, so
+    that build's checkpoint can't say they're still up."""
+    for p in glob.glob(os.path.join(RELEASE_STATE_DIR, "*.json")):
+        other = os.path.basename(p)[:-5]
+        up = load_checkpoint(other).get("uploaded") if other != key else None
+        if not up:
+            continue
+        top, imgs = up.get("files") or [], up.get("imgs") or {}
+        now = dict(up, files=[n for n in top if n not in names] if (up.get("host"), up.get("folder")) == (host, folder) else top)
+        if (imgs.get("host"), imgs.get("folder")) == (host, folder) and set(names) & set(imgs.get("files") or []):
+            now.pop("imgs")
+        if now != up:
+            mark_checkpoint(other, "uploaded", now)
 
 
 def run_doctor(conf):
@@ -484,6 +525,7 @@ def run_doctor(conf):
         if ok and host == "sourceforge":
             ok, msg = sfupload.check_project(conf_for(conf, "SF_USER", d), conf.get("SF_PROJECT", ""))
             line("OK" if ok else "FAIL", "%s: %s" % (d, msg))
+        line("OK", "%s: its files go to %s" % (d, hosts.describe(conf, d, "{version}", hosts.where(conf, d, "{version}"))))
         mode = imgs_mode_setting(conf, d) or "asked each time"
         line("OK", "%s: IMGs go up as %s; README.md on SourceForge: %s" % (
             d, mode, "yes" if sf_readme_on(conf) else "no"))
@@ -548,7 +590,7 @@ def make_entry(conf, device, info, version, url, recovery, style="lean"):
     if recovery or style == "full":
         e["recovery"] = recovery or ""
     for k in LINK_KEYS:
-        v = conf_for(conf, k.upper(), device)
+        v = tgpost.web_link(conf_for(conf, k.upper(), device))
         if v or style == "full":
             e[k] = v
     if style == "full":
@@ -567,23 +609,42 @@ def validate(entry, style="lean"):
         problems.append("version must look like 1.1 (the Updater compares major.minor)")
     if entry.get("download", "").startswith("http") is False:
         problems.append("download must be a link")
+    for k in LINK_KEYS + ["recovery"]:
+        v = entry.get(k)
+        if isinstance(v, str) and v and not WHOLE_LINK.match(v):
+            problems.append("%s must be a whole link, with https:// (the Updater crashes on \"%s\")" % (k, v))
     return problems
 
 
+def oddities(conf, device, entry):
+    """What loads fine but probably isn't meant that way: [text]."""
+    out, who = [], conf.get("MAINTAINER_" + device)
+    if who and entry.get("maintainer") != who:
+        out.append("%s says it's maintained by %s, but tools/release.conf says %s" % (
+            device, entry.get("maintainer") or "nobody", who))
+    m = re.search(r"sourceforge\.net/projects/[^/]+/files/(.+)/[^/]+/download", entry.get("download") or "")
+    if m and device not in m.group(1).lower().split("/"):
+        out.append("%s downloads from %s/ on SourceForge, not from its own folder" % (device, m.group(1)))
+    return out
+
+
 def check_all():
-    bad = 0
+    bad, conf = 0, load_conf(os.path.join(HERE, "release.conf"))
     for root, _, files in os.walk(os.path.join(REPO, "builds")):
         for f in sorted(files):
             if not f.endswith(".json"):
                 continue
-            p = os.path.join(root, f)
+            p, odd = os.path.join(root, f), []
             try:
                 data = json.loads(read(p))
                 entries = data["response"]
+                odd = oddities(conf, f[:-5], entries[0]) if entries else []
                 probs = [("#%d %s" % (i, x)) for i, e in enumerate(entries) for x in validate(e)]
             except Exception as e:
                 probs = ["not valid JSON / no response list: %s" % e]
             print(" %-40s %s" % (os.path.relpath(p, REPO), "OK" if not probs else "; ".join(probs)))
+            for o in odd:
+                print("   · %s" % o)
             bad += bool(probs)
     return 1 if bad else 0
 
@@ -684,18 +745,22 @@ def release_source(version):
 
 
 def write_changelog(device, version, dev_lines, out=None, again=False):
-    """Puts this release in changelogs/<device>.txt, which the Updater shows: the phone's own changes,
-    under source.txt's title for this version. again: this build is in there already."""
+    """Puts the phone's own changes on top of changelogs/<device>.txt, which the Updater shows, under
+    source.txt's title for this version. Without any, nothing is added. again: this build was released
+    before, so its entry is replaced. Returns (the file when it changed, the entry's title), or Nones."""
     path = os.path.join(REPO, "changelogs", device + ".txt")
+    to, lines = os.path.join(out, device + "-changelog.txt") if out else path, changelog.own_lines(dev_lines)
+    mine = tgpost.release_entry(device) if again else None
+    if not lines:
+        return (changelog.drop_entry(path, to, mine[0]) if mine else None), None
     src = release_source(version)
     head = src[0] if src and src[0] != changelog.NO_TITLE else head_for(version)
     there = [t for t, _ in entries(read(path))] if os.path.isfile(path) else []
-    if again and there:
-        head = there[0]
+    if mine:
+        head = mine[0]
     elif head in there:
         head = head_for(version)
-    body = [DEVICE] + ([l for l in dev_lines if l.strip()] or [tgpost.NOTHING_OWN])
-    return put_entry(path, os.path.join(out, device + "-changelog.txt") if out else path, head, body)
+    return put_entry(path, to, head, [DEVICE] + lines), head
 
 
 INSTRUCTIONS = """# Install Alch3myOS {version} on the {model} ({device})
@@ -1301,14 +1366,16 @@ def main(argv):
         files = [a.zip] + boot_files + a.extra
         tmp = None
         try:
-            if host == "sourceforge" and a.instructions and sf_readme_on(conf):
+            steps = a.instructions or published_instructions(device)
+            if host == "sourceforge" and steps and read(steps).strip() and sf_readme_on(conf):
                 import tempfile
                 tmp = tempfile.mkdtemp(prefix="alch3my-readme-")
-                shutil.copy(a.instructions, os.path.join(tmp, "README.md"))
+                with open(os.path.join(tmp, "README.md"), "w", encoding="utf-8") as f:
+                    f.write(with_this_build(read(steps), device, version, a.zip))
                 files.append(os.path.join(tmp, "README.md"))
             elif host == "sourceforge":
                 files = _alch3my_exclude_sf_readme(files)
-            upload_files(conf, device, folder, files, imgs_sub, key, a.reupload)
+            upload_files(conf, device, folder, files, imgs_sub, key, a.reupload, may_move=True)
         except hosts.HostError as e:
             raise Fail(str(e))
         finally:
@@ -1379,15 +1446,18 @@ def main(argv):
         print(" wrote %s" % notes)
     src = release_source(version)
     src_l = src[1] if src else []
-    changed.append(write_changelog(device, version, dev_l, a.out,
-                                   again=bool(old) and old[0].get("filename") == info["filename"]))
-    print(" wrote %s" % show(changed[-1]))
+    log, log_title = write_changelog(device, version, dev_l, a.out,
+                                     again=bool(old) and old[0].get("filename") == info["filename"])
+    if log:
+        changed.append(log)
+        print(" wrote %s" % show(log))
+    if not log_title:
+        print(" no changes just for this phone, so its changelog gets nothing for this build")
 
-    if a.instructions and not a.out:
-        ip = os.path.join(REPO, "instructions", device + ".md")
+    ip = os.path.join(REPO, "instructions", device + ".md")
+    if a.instructions and not a.out and read(a.instructions).strip() != (read(ip).strip() if os.path.isfile(ip) else ""):
         os.makedirs(os.path.dirname(ip), exist_ok=True)
-        if os.path.abspath(a.instructions) != os.path.abspath(ip):
-            shutil.copy(a.instructions, ip)
+        shutil.copy(a.instructions, ip)
         changed.append(ip)
         print(" wrote %s" % show(ip))
     if a.out:
@@ -1399,7 +1469,8 @@ def main(argv):
         rel = sorted(set(os.path.relpath(p, REPO) for p in changed))
         steps = [(["git", "-C", REPO, "add"] + rel, None),
                  (["git", "-C", REPO, "commit", "-q", "-m", release_title(conf, [device], version),
-                   "-m", "Source changelog: %s" % (src[0] if src else "none")], "Committed")]
+                   "-m", "Source changelog: %s\nDevice changelog: %s" % (src[0] if src else "none", log_title or "none")],
+                  "Committed")]
         for cmd, done in steps:
             if done == "Committed" and subprocess.run(["git", "-C", REPO, "diff", "--cached", "--quiet"]).returncode == 0:
                 print(" %s✔ Nothing new to commit: the OTA repo already has this%s" % (C["g"], C["0"]))
@@ -1410,7 +1481,8 @@ def main(argv):
                 raise Fail("%s failed: fix that, then run upload again and pick \"OTA update only\""
                            % " ".join(cmd[3:5]))
             if done:
-                print(" %s✔ %s: %s%s" % (C["g"], done, release_title(conf, [device], version), C["0"]))
+                print(" %s✔ %s: %s%s  %s(%s)%s" % (C["g"], done, release_title(conf, [device], version), C["0"],
+                                                  C["d"], ", ".join(rel), C["0"]))
         if a.push:
             ok, why = push_ota(conf)
             if not ok:
@@ -1455,7 +1527,8 @@ GUIDES = {
     3. m bacon                          (the zip lands in out/target/product/<phone>/)
     4. upload""",
     "screen": """Everything is filled in already. Look it over, then:
-  Enter   releases it: uploads the files, updates the Updater and the website, pushes
+  Enter   releases it: uploads the files, updates the Updater and the website, pushes. What has
+          nothing new in it (the changelog, the install steps) stays exactly as it is
   1-8     changes that line; you come back here afterwards
   t       sends it to your tester group first, with a poll. Later: upload --public
   u       only uploads the files; phones aren't told
@@ -1478,23 +1551,28 @@ GUIDES = {
   Both                  the zip and the files.
   Set it for good in tools/release.conf: IMGS_UPLOAD_MODE=zip | extract | both (or _<phone>).""",
     "instructions": """The flashing steps people see on the website (install.html?device=<phone>).
-  Standard            written for this phone, this build and how its boot images go up.
-  The published ones  what instructions/<phone>.md says now, with this build's file name in it.
-                      It starts there when someone changed them by hand.
-  Edit them           opens them in your editor (nano unless EDITOR says otherwise); plain Markdown.""",
+  Leave them     what's on the website stays exactly as it is. It starts there, every time: the
+                 website puts the newest build's file name in them by itself.
+  Write them     the standard steps for this phone, its stock build and how its boot images go up.
+  Edit them      opens them in your editor (nano unless EDITOR says otherwise); plain Markdown.
+  Remove them    the website shows its own standard steps again.
+  upload says so on the screen when they name another stock build or other images than this ROM has.""",
     "links": """The buttons under the update in the phone's Updater (empty ones aren't shown):
   Telegram group, Forum / XDA thread, Donations.
-  e) edit, then for each: Enter keeps it, a link changes it, - removes it.
+  e) edit, then for each: Enter keeps it, a link changes it, - removes it. https:// can be left out.
   For one phone or every phone; saved for next time (in ~/.config/alch3my/release.conf).
   The IMGs button is filled in for you when you upload them.""",
-    "where": """Where each phone's files go, from your setup. The folder tree shows what lands where.
+    "where": """Where the phone's files go. It starts in the phone's own folder: upload knows the phone from the
+  build. The tree shows what lands where, and under it are the folders the phone has already.
   Enter   it's right
-  f       another folder, just this time ({device} and {version} get filled in)
-  i       the folder the separate .img files get inside it, just this time (- for none). It's made
-          for you. For good: IMGS_FOLDER in tools/release.conf
+  1-9     that folder instead
+  a name  a new folder in the phone's own one, like beta or beta/{version}. The phone's codename
+          alone means right in it
+  /name   one outside it, from the project's home ({device} and {version} get filled in)
+  i       the folder the separate .img files get inside it (- for none). It's made for you
+  s       from now on, always the way it is now
   h       another place for this phone (SourceForge, Google Drive..., your server, by hand)
-  c       check the login and make the folder now, before the upload
-  Change it for good: upload --setup""",
+  c       check the login and make the folder now, before the upload""",
     "sourceforge": """SourceForge, set up once:
   1. Make an account at sourceforge.net, and ask the project lead to add it to the
      alch3myos project (Admin > User Permissions).
@@ -1522,6 +1600,7 @@ GUIDES = {
     "device": """What's new: only this phone's own changes (device tree, kernel, vendor blobs). It's what
   its Updater and the website's Device changelog show.
   Enter  use them      e  edit      r  make them again from recent commits      n  none
+  With none, nothing is written: its changelog stays as it is.
   What changed for every phone isn't written here: it comes from changelogs/source.txt, which only
   the project leads write. upload shows it in the Telegram post by itself and never changes it.""",
     "testers": """Testers first: the people who try your build before everyone gets it.
@@ -1743,13 +1822,15 @@ def notes_step(model, path, remake, days):
         ls = device_part(read(path)) if os.path.isfile(path) else []
         print("\n %sWhat's new for the %s%s  %s(%d change%s; this is what its Updater shows)%s" % (
             C["b"], model, C["0"], C["d"], len(ls), "" if len(ls) == 1 else "s", C["0"]))
-        show_lines(ls, 30) if ls else print("   %s(nothing just for this phone)%s" % (C["d"], C["0"]))
+        show_lines(ls, 30) if ls else print("   %s(nothing just for this phone, so nothing is added to its changelog)%s" % (C["d"], C["0"]))
         a = ask("Enter) use %s   e) edit   r) again from the last %d days   n) none   ?) help  >" % (
             "them" if ls else "that", days)).lower()
         if a == "e":
             if not ls:
                 write_lines(path, [])
             edit(path)
+            if not device_part(read(path)):
+                write_lines(path, [])
         elif a == "r":
             made = remake()
             if made:
@@ -1780,7 +1861,7 @@ def links_step(conf, devices):
             if len(devices) > 1:
                 print("   %s%s%s" % (C["c"], d, C["0"]))
             for k in LINK_KEYS:
-                v = conf_for(conf, k.upper(), d)
+                v = tgpost.web_link(conf_for(conf, k.upper(), d))
                 print("   %-20s %s" % (LINK_LABELS[k], v if v else C["d"] + "-" + C["0"]))
         print("   %-20s %s" % ("IMGs", C["d"] + "linked for you when you upload them" + C["0"]))
         a = ask("Enter) keep   e) edit   ?) help  >").lower()
@@ -1798,7 +1879,9 @@ def links_step(conf, devices):
             v = ask("%s [%s]:" % (LINK_LABELS[k], cur or "-"), "\0")
             if v == "\0":
                 continue
-            v = "" if v == "-" else v
+            v = "" if v == "-" else tgpost.web_link(v)
+            while v and not WHOLE_LINK.match(v):
+                v = tgpost.web_link(ask("That isn't a link. %s (Enter: none):" % LINK_LABELS[k])).strip("-")
             key = k.upper() + ("_" + who if who else "")
             conf[key] = v
             save_local(key, v)
@@ -1863,10 +1946,10 @@ def setup_host(conf, device, devs):
             if keys:
                 print("   %sSourceForge needs this key (once): sourceforge.net > Account > SSH Settings, paste:%s" % (C["d"], C["0"]))
                 print("   " + read(keys[0]).strip())
-            tpl = ask("Folder inside %s/ ({device} and {version} get filled in)%s:" % (
-                conf.get("SF_PROJECT", "?"), keep(conf_for(conf, "SF_PATH", first) or "{device}/{version}")),
-                conf_for(conf, "SF_PATH", first) or "{device}/{version}")
-            put("SF_PATH", tpl.strip("/"))
+            print("   %sEvery phone has a folder of its own there, and its files go inside it.%s" % (C["d"], C["0"]))
+            tpl = ask("Folder ({device} and {version} get filled in)%s:" % keep(hosts.usual(conf, first)), hosts.usual(conf, first))
+            put("SF_PATH", hosts.in_phone(tpl, first))
+            print("   %s" % hosts.describe(conf, first, "{version}", hosts.where(conf, first, "{version}")))
         elif host == "rclone":
             while not shutil.which("rclone"):
                 print("   rclone isn't installed. Install it in another terminal:\n"
@@ -2174,7 +2257,8 @@ def set_where(conf, d, P, tpl=None, imgs_tpl=None):
         (imgs_names(P["boot_name"], P["boot_imgs"], P["imgs_mode"]) if "IMGs" in P["what"] else [])
 
 
-STEPS = ("Standard, written for this build", "The published ones, with this build's file name", "Edited", "The website's stay as they are")
+STEPS = {"keep": "The website's stay as they are", "standard": "Written again for this build", "edited": "Edited",
+         "none": "Removed: the website shows its standard ones"}
 ROM_NAME = r"[A-Za-z0-9]+-\d+\.\d+(?:\.\d+)?-%s-[A-Za-z0-9]+-\d{8}(?:-\d{4,6})?\.zip"
 
 
@@ -2184,46 +2268,61 @@ def with_this_build(text, d, version, rom):
     return re.sub(r"(?m)^(# Install Alch3myOS )\S+", r"\g<1>" + version, text, count=1)
 
 
-def bare_steps(text):
-    """Flashing steps without what differs from build to build, and without the wording that
-    earlier versions of standard_instructions() had."""
-    for a, b in ((r"(?m)^2\. (Be on the stock build this ROM is based on: |Your phone can be on stock |"
-                  r"Be on the official firmware this ROM is based on\.).*$", "2."),
-                 (" and the .img files next to it", ""), (r"from the release folder into one folder", "into one folder"),
-                 (r"into one folder \(the IMGs button on the \[Downloads page\]\([^)]*\) has them\)", "into one folder"),
-                 (r"\s+", " ")):
-        text = re.sub(a, b, text)
-    return text.strip()
-
-
-def own_steps(conf, d, P):
-    """Has someone changed this phone's published flashing steps by hand?"""
-    p = published_instructions(d)
-    if not p:
-        return False
-    mine = bare_steps(with_this_build(read(p), d, P["version"], P["rom"]))
-    return all(bare_steps(generate_website_instructions(
-        P["rom"], d, P["version"], m, conf_for(conf, "INSTALL_NOTE", d), conf,
-        boot_zip_name(conf, d, P["version"], P["rom"]))) != mine for m in IMGS_MODES)
-
-
 def write_steps(conf, d, P):
-    """The flashing steps file for this release, the way P["steps"] says."""
-    P["instr"] = os.path.join(P["out"], d + "-instructions.md")
-    if P["steps"] == 3:
-        P["instr"] = None
-    elif P["steps"] == 0 or not published_instructions(d) and P["steps"] == 1:
-        with open(P["instr"], "w", encoding="utf-8") as f:
-            f.write(generate_website_instructions(P["rom"], d, P["version"], P["imgs_mode"],
-                                                  conf_for(conf, "INSTALL_NOTE", d), conf, P["boot_name"]))
-    elif P["steps"] == 1:
-        with open(P["instr"], "w", encoding="utf-8") as f:
-            f.write(with_this_build(read(published_instructions(d)), d, P["version"], P["rom"]))
+    """The flashing steps file for this release, the way P["steps"] says. None: they stay as they are."""
+    P["instr"], now = None, published_instructions(d)
+    if P["steps"] == "keep" or P["steps"] == "none" and not now:
+        P["steps"] = "keep"
+        return
+    path = os.path.join(P["out"], d + "-instructions.md")
+    if P["steps"] == "standard":
+        text = generate_website_instructions(P["rom"], d, P["version"], P["imgs_mode"], conf_for(conf, "INSTALL_NOTE", d),
+                                             conf, P["boot_name"])
+    else:
+        text = with_this_build(read(path), d, P["version"], P["rom"]) if P["steps"] == "edited" else ""
+    if now and with_this_build(read(now), d, P["version"], P["rom"]).strip() == text.strip():
+        P["steps"] = "keep"
+        return
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+    P["instr"] = path
+
+
+BUILD_ID = re.compile(r"\b[A-Z0-9]{4}\.\d{6}\.\d{3}(?:\.[A-Z0-9]+)?\b")
+
+
+def steps_behind(d, P):
+    """What the website's flashing steps say that isn't right for this build, or ""."""
+    now = published_instructions(d)
+    text, said = read(now) if now else "", []
+    ids, stock = set(BUILD_ID.findall(text)), P["facts"]["build_id"]
+    if ids and stock and stock not in ids:
+        said.append("stock build %s, and this ROM is based on %s" % (" or ".join(sorted(ids)), stock))
+    flashed = set(re.findall(r"fastboot flash\b.*?\s(\w+\.img)", text))
+    missing = [i for i in P["boot_imgs"] if flashed and i not in flashed and i in STANDARD_IMGS]
+    if missing:
+        said.append("nothing about %s, which this ROM has" % ", ".join(missing))
+    zips = re.search(r"[\w.-]+-(?:imgs|boot-images)\.zip", text)
+    if "IMGs" in P["what"] and flashed:
+        if zips and P["imgs_mode"] == "extract":
+            said.append("to unzip %s, and this release has the .img files each on its own" % zips.group())
+        elif not zips and P["imgs_mode"] == "zip":
+            said.append("nothing about %s, which the boot images are in" % P["boot_name"])
+    return "; ".join(said)
 
 
 def remake_notes(d, days):
     dev_dir = next((x for x in sorted(glob.glob(os.path.join(TOP, "device", "*", d))) if os.path.isdir(x)), None)
     return make_notes(TOP, d, days, os.path.relpath(dev_dir, TOP) if dev_dir else None)[0]
+
+
+def not_told(d, lines, again):
+    """Changes from the commits without what the phone's last entries have already. again: the newest one
+    is this build's own."""
+    own = tgpost.release_entry(d) if again else None
+    last = [e for e in tgpost.changelog_entries(os.path.join(REPO, "changelogs", d + ".txt"))[:4] if not own or e[0] != own[0]]
+    told = {re.sub(r"^[-•*\s]+", "", l).strip().lower() for _, ls in last[:3] for l in ls}
+    return changelog.own_lines([l for l in lines if re.sub(r"^[-•*\s]+", "", l).strip().lower() not in told])
 
 
 def plan_phone(conf, d, rom, days):
@@ -2240,8 +2339,9 @@ def plan_phone(conf, d, rom, days):
     P["dev_file"] = os.path.join(out_dir, d + "-device-notes.txt")
     if not (os.path.isfile(P["dev_file"]) and os.path.getmtime(P["dev_file"]) > os.path.getmtime(rom)):
         made = os.path.join(out_dir, d + "-notes.txt")
-        write_lines(P["dev_file"], device_part(read(made)) if os.path.isfile(made) else remake_notes(d, days))
-    P["steps"] = 1 if own_steps(conf, d, P) else 0
+        write_lines(P["dev_file"], not_told(d, device_part(read(made)) if os.path.isfile(made) else remake_notes(d, days),
+                                            bool(P["old"]) and P["old"][0].get("filename") == os.path.basename(rom)))
+    P["steps"] = "keep"
     write_steps(conf, d, P)
     return P
 
@@ -2252,7 +2352,7 @@ class Plan:
     def __init__(self, conf, builds):
         self.conf, self.days = conf, int(conf.get("CHANGELOG_DAYS") or 4)
         self.tpls, self.imgs_tpl = {}, None
-        self.logins, self.can_push = {}, None
+        self.logins, self.looks, self.can_push = {}, {}, None
         self.commit_only, self.pr = False, False
         self.builds(builds)
         tconf = tgpost.settings()
@@ -2280,6 +2380,25 @@ class Plan:
         if key not in self.logins:
             self.logins[key] = hosts.check(self.conf, d)
         return self.logins[key]
+
+    def look(self, d, folder):
+        """hosts.look() of a folder, asked once."""
+        P = self.ph[d]
+        key = (P["host"], conf_for(self.conf, "SF_USER", d), hosts.remote(self.conf, d), folder)
+        if key not in self.looks:
+            self.looks[key] = hosts.look(self.conf, d, folder)
+        return self.looks[key]
+
+    def changes(self):
+        """The files in vendor/OTA this release changes."""
+        out = []
+        for d, P in self.ph.items():
+            out.append("builds/%s/%s.json" % (P["variant"], d))
+            if device_part(read(P["dev_file"])):
+                out.append("changelogs/%s.txt" % d)
+            if P["instr"]:
+                out.append("instructions/%s.md" % d)
+        return out
 
     def checks(self):
         """[(what, ok, text)]. ok None: worth knowing, but nothing to fix here."""
@@ -2314,6 +2433,19 @@ class Plan:
             out.append(("push", None, "Only committed here for now. Send it later with upload --pr"))
         else:
             out.append(("push", False, "Can't push to Alch3myOS/OTA, and the GitHub CLI isn't ready for a pull request"))
+        for d, P in self.ph.items():
+            if hosts.outside(conf, d, P["folder"]):
+                out.append(("where", None, "%s's files go to %s/, outside its own folder on SourceForge (4 changes it)" % (d, P["folder"])))
+            behind = steps_behind(d, P) if P["steps"] == "keep" else ""
+            if behind:
+                out.append(("steps", None, "The website's install steps for %s say %s (6 changes them)" % (d, behind)))
+            wrong = [LINK_LABELS[k] for k in LINK_KEYS if (conf_for(conf, k.upper(), d) or "").strip() and
+                     not WHOLE_LINK.match(tgpost.web_link(conf_for(conf, k.upper(), d)))]
+            if wrong:
+                out.append(("links", False, "%s: %s in your settings isn't a link. 8 changes it" % (d, " and ".join(wrong))))
+            if conf_for(conf, "MAINTAINER", d) in ("", "Alch3myOS"):
+                out.append(("who", None, "Nobody is named in tools/release.conf (MAINTAINER_%s), so the Updater says "
+                            "Alch3myOS maintains it" % d))
         for v in dict.fromkeys(P["version"] for P in self.ph.values()):
             src = release_source(v)
             if not src:
@@ -2337,11 +2469,13 @@ def telegram_line(plan):
     return "Posted to " + ", ".join(tgpost.targets_for(tgpost.settings(), plan.devices[0]))
 
 
-def show_plan(plan, checks, keys=False):
+def show_plan(plan, checks, keys=False, others=()):
+    """others: phones that have a build too, for the first line."""
     conf, many = plan.conf, len(plan.devices) > 1
     print("\n %s⚗  Alch3myOS release%s\n" % (C["b"] + C["m"], C["0"]))
     screen_row(1, "Phones" if many else "Phone", ", ".join("%s (%s)" % (P["facts"]["model"], d)
-                                                          for d, P in plan.ph.items()))
+                                                          for d, P in plan.ph.items()),
+               "also built: " + ", ".join(others) if others else "")
 
     def rows(n, label, line):
         for i, (d, P) in enumerate(plan.ph.items()):
@@ -2364,8 +2498,8 @@ def show_plan(plan, checks, keys=False):
 
     def news(d, P):
         n = len(device_part(read(P["dev_file"])))
-        return "%d change%s for the %s" % (n, "" if n == 1 else "s", P["facts"]["model"]) if n else \
-            "Nothing just for the %s" % P["facts"]["model"], ""
+        return ("%d change%s for the %s" % (n, "" if n == 1 else "s", P["facts"]["model"]), "") if n else \
+            ("Nothing just for the %s" % P["facts"]["model"], "its changelog stays as it is")
     rows(5, "What's new", news)
     rows(6, "Install steps", lambda d, P: (STEPS[P["steps"]], d if many else ""))
     screen_row(7, "Telegram", telegram_line(plan))
@@ -2375,7 +2509,7 @@ def show_plan(plan, checks, keys=False):
     if src:
         print("\n     %sSource changes: %d from changelogs/source.txt%s%s" % (
             C["d"], len(src[1]), " (%s)" % src[0] if src[0] != changelog.NO_TITLE else "", C["0"]))
-    print()
+    print("%s     %sIt changes only: %s%s\n" % ("" if src else "\n", C["d"], ", ".join(plan.changes()), C["0"]))
     for _, ok, text in checks:
         if ok is False and len(text) > 130 and ". " in text:
             text = text.split(". ")[0] + (". Enter helps you fix it" if keys else "")
@@ -2423,28 +2557,37 @@ def pick_files(plan):
     c = pick("Files", opts, cur + 1 if have else 1)
     for d, P in plan.ph.items():
         set_files(plan.conf, d, P, c if P["boot_imgs"] else 3)
-        write_steps(plan.conf, d, P) if P["steps"] == 0 else None
+        write_steps(plan.conf, d, P) if P["steps"] == "standard" else None
     plan.where()
 
 
 def pick_steps(plan):
     topic("instructions")
     for d, P in plan.ph.items():
-        has = published_instructions(d)
+        now, behind = published_instructions(d), steps_behind(d, P)
         print("\n %sInstall steps for the %s%s  %s(the website's install page)%s" % (
             C["b"], P["facts"]["model"], C["0"], C["d"], C["0"]))
-        opts = [(STEPS[0], "")] + ([(STEPS[1], "")] if has else []) + [("Edit them", "opens them in your editor"),
-                                                                      ("Leave the website's as they are", "")]
-        label = opts[pick("Steps", opts, 2 if P["steps"] == 1 and has else 1)][0]
-        if label == "Edit them":
-            if not P["instr"]:
-                P["steps"] = 1 if has else 0
-                write_steps(plan.conf, d, P)
-            edit(P["instr"])
-            P["steps"] = 2
-        else:
-            P["steps"] = STEPS.index(label) if label in STEPS else 3
-            write_steps(plan.conf, d, P)
+        if behind:
+            print("   %sThe website's say %s.%s" % (C["y"], behind, C["0"]))
+        opts = [("keep", "Leave the website's as they are" if now else "None: the website shows its standard ones", ""),
+                ("standard", "Write them for this build" if not now else "Write them again for this build", "")]
+        opts.append(("edited", "Edit them", "opens them in your editor"))
+        if now:
+            opts.append(("none", "Remove them", "the website shows its standard ones"))
+        keys = [k for k, _, _ in opts]
+        P["steps"] = keys[pick("Steps", [o[1:] for o in opts], keys.index(P["steps"]) + 1 if P["steps"] in keys else 1)]
+        if P["steps"] == "edited":
+            path = os.path.join(P["out"], d + "-instructions.md")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(read(now) if now else generate_website_instructions(
+                    P["rom"], d, P["version"], P["imgs_mode"], conf_for(plan.conf, "INSTALL_NOTE", d), plan.conf, P["boot_name"]))
+            edit(path)
+            if not read(path).strip():
+                P["steps"] = "none"
+        asked = P["steps"]
+        write_steps(plan.conf, d, P)
+        if asked != P["steps"] and now:
+            print("   %sThey say what the website's say already, so those stay as they are.%s" % (C["d"], C["0"]))
 
 
 def pick_telegram(plan):
@@ -2490,52 +2633,124 @@ def post_state(plan, d, links=None):
             "links": links}
 
 
+def shelf(plan, d):
+    """What the phone has on its host already: ([its folders, newest version first], [files lying loose
+    in its own folder], that folder, why it can't be seen)."""
+    conf, P = plan.conf, plan.ph[d]
+    if P["host"] == "manual":
+        return [], [], "", ""
+    if not plan.login(d)[0]:
+        return [], [], "", plan.login(d)[1]
+    home = d if hosts.outside(conf, d, P["folder"]) else hosts.home(conf, d, P["folder"])
+    dirs, files, why = plan.look(d, home)
+    skip = (hosts.TESTING, hosts.PULLED)
+    names = sorted(n for n in dirs if n not in skip and home + "/" + n != hosts.under(P["folder"], P["imgs_sub"]))
+    names.sort(key=lambda n: [-int(x) for x in re.findall(r"\d+", n)] if n[0].isdigit() else [1])
+    found = [home + "/" + n for n in names]
+    if P["folder"] in found:
+        inside = [n for n in plan.look(d, P["folder"])[0] if n not in skip and n != P["imgs_sub"] and not
+                  re.search(r"(?i)img|image", n)]
+        i = found.index(P["folder"]) + 1
+        found[i:i] = [P["folder"] + "/" + n for n in sorted(inside)]
+    usual = hosts.where(conf, d, P["version"])
+    if usual not in found:
+        found.insert(0, usual)
+    return found, files, home, "" if why == "new" else why
+
+
+def keep_where(plan):
+    """Makes the folders the screen has now the usual ones, from now on."""
+    conf = plan.conf
+    for d in plan.devices:
+        key, tpl = hosts.template_key(conf, d), plan.tpls.get(d)
+        if key and tpl:
+            one = "%s_%s" % (key, d)
+            if one in conf or "{device}" not in tpl:
+                key = one
+            conf[key] = tpl
+            save_local(key, tpl)
+        if plan.imgs_tpl is not None:
+            one = "IMGS_FOLDER_" + d
+            key = one if one in conf else "IMGS_FOLDER"
+            conf[key] = plan.imgs_tpl
+            save_local(key, plan.imgs_tpl)
+        tick(True, "%s: from now on %s" % (d, hosts.describe(conf, d, "{version}", hosts.where(conf, d, "{version}"))))
+    plan.tpls, plan.imgs_tpl = {}, None
+
+
+def show_where(plan):
+    """The folders of each phone and what lands in them."""
+    many = len(plan.devices) > 1
+    for d, P in plan.ph.items():
+        own = [n for n in P["upload_names"] if P["imgs_sub"] and n.endswith(".img")]
+        names = [n for n in P["upload_names"] if n not in own]
+        if P["host"] == "sourceforge":
+            tree = sfupload.tree(plan.conf.get("SF_PROJECT", "?"), P["folder"], names, P["imgs_sub"], own)
+            for l in (tree if d == plan.devices[0] else tree[1:]):
+                print(l)
+        else:
+            print("   %s%s%s  %s" % (C["c"] + (d + "  ") if many else "", hosts.NAMES[P["host"]].split(" (")[0],
+                                     C["0"], C["d"] + hosts.describe(plan.conf, d, P["version"], P["folder"]) + C["0"]))
+            for l in sfupload.branches(names, P["imgs_sub"], own, "     "):
+                print(l)
+
+
 def where_step(plan):
-    """Where each phone's files go: another folder, another place, or check it now."""
+    """Where each phone's files go: one of its folders, a new one, another place, or check it now."""
     conf, devices, ph = plan.conf, plan.devices, plan.ph
     many = len(devices) > 1
     while True:
         topic("where")
         print("\n %sWhere it goes%s" % (C["b"], C["0"]))
-        for d in devices:
-            P = ph[d]
-            own = [n for n in P["upload_names"] if P["imgs_sub"] and n.endswith(".img")]
-            names = [n for n in P["upload_names"] if n not in own]
-            if P["host"] == "sourceforge":
-                tree = sfupload.tree(conf.get("SF_PROJECT", "?"), P["folder"], names, P["imgs_sub"], own)
-                for l in (tree if d == devices[0] else tree[1:]):
-                    print(l)
-            else:
-                print("   %s%s%s  %s" % (C["c"] + (d + "  ") if many else "", hosts.NAMES[P["host"]].split(" (")[0],
-                                         C["0"], C["d"] + hosts.describe(conf, d, P["version"], P["folder"]) + C["0"]))
-                for l in sfupload.branches(names, P["imgs_sub"], own, "     "):
-                    print(l)
         loose = [d for d in devices if any(n.endswith(".img") for n in ph[d]["upload_names"]) and ph[d]["host"] != "manual"]
-        if any(ph[d]["host"] != "manual" for d in devices):
-            print("   %sMissing folders get made before the upload.%s" % (C["d"], C["0"]))
-        a = ask("Enter) looks right   f) another folder   %sh) another place   c) check now   ?) help  >" % (
-            "i) folder for the IMGs   " if loose else "")).lower()
-        if a == "f":
-            tkeys = [d for d in devices if hosts.template_key(conf, d)]
-            if not tkeys:
-                continue
-            print("   %s{device} and {version} get filled in%s" % (C["d"], C["0"]))
-            nf = ask("Folder (now %s):" % ph[tkeys[0]]["folder"]).strip()
-            if nf:
-                for d in tkeys:
-                    plan.tpls[d] = nf.strip("/") if ph[d]["host"] == "sourceforge" else nf.rstrip("/")
+        online = [d for d in devices if ph[d]["host"] != "manual"]
+        show_where(plan)
+        choices = []
+        for d in online:
+            found, files, home, why = shelf(plan, d)
+            more = [f for f in found if f != ph[d]["folder"]][:9 // len(online)]
+            if why:
+                print("   %sCan't look into %s's folders (%s).%s" % (C["y"], d, why, C["0"]))
+            elif more:
+                print("   %s%s can go here too:%s" % (C["d"], d if many else "It", C["0"]))
+            there = plan.look(d, home)[0] if home else []
+            for f in more if not why else ():
+                choices.append((d, f))
+                new = f.startswith(home + "/") and f[len(home) + 1:].split("/")[0] not in there
+                print("   %s%d)%s %s/%s" % (C["c"], len(choices), C["0"], f, "  %s(new)%s" % (C["d"], C["0"]) if new else ""))
+            if files:
+                print("   %s%d file%s in %s/ itself, outside any version: %s%s" % (
+                    C["d"], len(files), " lies" if len(files) == 1 else "s lie", home,
+                    ", ".join(sorted(files, key=lambda n: not n.endswith(".zip"))[:2]) + (" ..." if len(files) > 2 else ""), C["0"]))
+        if online:
+            print("   %sFolders that aren't there yet get made before the upload.%s" % (C["d"], C["0"]))
+        typed = ask("Enter) looks right   %s%s%s%sh) another place   c) check   ?) help  >" % (
+            ("1%s) that folder   " % ("-%d" % len(choices) if len(choices) > 1 else "")) if choices else "",
+            "or type a folder's name   " if online else "", "i) IMGs folder   " if loose else "",
+            "s) always like this   " if plan.tpls or plan.imgs_tpl is not None else ""))
+        a = typed.lower()
+        if a == "":
+            return
+        if a.isdigit() and len(a) < 2 and int(a) <= len(choices) and choices:
+            if int(a):
+                d, f = choices[int(a) - 1]
+                plan.tpls[d] = hosts.as_template(conf, d, ph[d]["version"], f)
         elif a == "i" and loose:
             print("   %sThe .img files get a folder of their own. {device} and {version} get filled in.%s" % (C["d"], C["0"]))
             nf = ask("Folder for the IMGs (now %s; - for none):" % (ph[loose[0]]["imgs_sub"] or "none, they're next to the ROM")).strip()
             if nf:
                 plan.imgs_tpl = "" if nf == "-" else nf
+        elif a == "s" and (plan.tpls or plan.imgs_tpl is not None):
+            keep_where(plan)
         elif a == "h":
             who = devices[0] if not many else devices[pick("Which phone?", [(d, "") for d in devices])]
             setup_host(conf, who, devices)
             plan.tpls.pop(who, None)
             plan.logins.clear()
+            plan.looks.clear()
         elif a == "c":
             plan.logins.clear()
+            plan.looks.clear()
             for d in devices:
                 ok, why = plan.login(d)
                 tick(ok, "%s: %s" % (d, why))
@@ -2545,8 +2760,11 @@ def where_step(plan):
                     full_path = hosts.under(ph[d]["folder"], ph[d]["imgs_sub"] if d in loose else "")
                     ok, why = sfupload.ensure_folders(conf_for(conf, "SF_USER", d), conf.get("SF_PROJECT"), full_path)
                     tick(ok, "%s/ is ready" % full_path, "couldn't make %s/: %s" % (full_path, why))
-        elif a == "":
-            return
+        elif len(a) < 2 or not online or ".." in a.split("/") or not re.match(r"[\w./{}+@:~ -]+$", typed):
+            print("   %sPick a number or a letter from the line above, or type a folder's name, like beta or 1.2.%s" % (C["y"], C["0"]))
+        else:
+            for d in online:
+                plan.tpls[d] = hosts.typed(conf, d, ph[d]["version"], ph[d]["folder"], typed)
         plan.where()
 
 
@@ -2589,7 +2807,7 @@ def ready(plan, asking=True, how="release"):
                 return False
         else:
             print("\n %s%s%s" % (C["y"], text, C["0"]))
-            if what == "clean" or not yes("Release it anyway?", False):
+            if what in ("clean", "links") or not yes("Release it anyway?", False):
                 return False
             break
     if asking and how != "files" and plan.can_push[0] and not plan.source() and \
@@ -2599,6 +2817,35 @@ def ready(plan, asking=True, how="release"):
         catch_up(conf)
         return False
     return True
+
+
+def lunched():
+    """The phone this terminal is set up to build (lunch), or ""."""
+    out = os.environ.get("ANDROID_PRODUCT_OUT") or ""
+    return os.path.basename(out.rstrip("/")) or os.environ.get("TARGET_PRODUCT", "").rpartition("_")[2]
+
+
+def released(conf, d, rom):
+    """Is this the build phones get already?"""
+    for variant in ("gapps", "vanilla"):
+        try:
+            if json.loads(read(os.path.join(REPO, "builds", variant, d + ".json")))["response"][0]["filename"] == os.path.basename(rom):
+                return True
+        except (OSError, ValueError, KeyError, IndexError, TypeError):
+            pass
+    return False
+
+
+def pick_newest(conf, builds):
+    """(the build to start with, the phones with a build that isn't out). It starts with the phone this
+    terminal builds when its newest zip isn't released yet, and with the newest zip of all otherwise."""
+    newest = {}
+    for d, p in builds:
+        newest.setdefault(d, p)
+    waiting = [d for d, p in newest.items() if not released(conf, d, p)]
+    mine = lunched()
+    first = mine if mine in waiting else builds[0][0]
+    return (first, newest[first]), waiting
 
 
 def menu(argv, then=None):
@@ -2617,7 +2864,8 @@ def menu(argv, then=None):
         raise Fail("no Alch3myOS zips in out/target/product/%s; run m bacon first"
                    % (argv[0] + "/" if argv else "*/"))
     conf = load_conf(os.path.join(HERE, "release.conf"))
-    plan = Plan(conf, builds[:1])
+    start, waiting = pick_newest(conf, builds)
+    plan = Plan(conf, [start])
     if then == "t":
         import releases
         rc = releases.testers(plan)
@@ -2626,14 +2874,16 @@ def menu(argv, then=None):
         return rc
     while True:
         print(" %sChecking your logins and GitHub ...%s" % (C["d"], C["0"])) if not plan.logins else None
-        show_plan(plan, plan.checks(), keys=True)
+        show_plan(plan, plan.checks(), keys=True, others=[d for d in waiting if d not in plan.ph])
         topic("screen")
         forget_keys()
         a = ask(">").lower()
         if a in ("q", "quit"):
             raise Fail("cancelled; nothing was changed")
         if a == "1":
-            pick_phones(plan, builds if argv else find_builds())
+            builds = builds if argv else find_builds()
+            waiting = pick_newest(conf, builds)[1]
+            pick_phones(plan, builds)
         elif a == "2":
             pick_build(plan, builds)
         elif a == "3":
@@ -2701,7 +2951,7 @@ def release(plan, how="release"):
             finally:
                 shutil.rmtree(tmp, ignore_errors=True) if tmp else None
             continue
-        args = [P["rom"], "--device", d, "--variant", P["variant"], "--where", P["folder"], "--imgs-mode",
+        args = [P["rom"], "--device", d, "--variant", P["variant"], "--where", hosts.exactly(conf, d, P["folder"]), "--imgs-mode",
                 P["imgs_mode"], "--imgs-folder=" + P["imgs_sub"], "--device-notes", P["dev_file"]]
         if P["instr"]:
             args += ["--instructions", P["instr"]]
@@ -2713,9 +2963,10 @@ def release(plan, how="release"):
                 print("\n %sWould go up:%s %s" % (C["b"], C["0"], ", ".join(P["upload_names"]) or "nothing"))
                 print(" %sThe JSON it would publish:%s" % (C["b"], C["0"]))
                 print(read(os.path.join(tmp, d + ".json")).rstrip())
-                title, lines = entries(read(os.path.join(tmp, d + "-changelog.txt")))[0]
-                print(" %sWhat its Updater would show:%s\n   %s" % (C["b"], C["0"], title))
-                show_lines([l for l in lines if l.strip()], 30)
+                if device_part(read(P["dev_file"])):
+                    title, lines = entries(read(os.path.join(tmp, d + "-changelog.txt")))[0]
+                    print(" %sWhat its Updater would show:%s\n   %s" % (C["b"], C["0"], title))
+                    show_lines([l for l in lines if l.strip()], 30)
             finally:
                 shutil.rmtree(tmp, ignore_errors=True)
             continue
@@ -2736,7 +2987,8 @@ def release(plan, how="release"):
         if load_checkpoint(key).get("testing"):
             mark_checkpoint(key, "testing", dict(load_checkpoint(key)["testing"], public=time.strftime("%Y-%m-%d %H:%M")))
     if dry:
-        print("\n %sDry run: nothing uploaded, written or pushed.%s" % (C["y"], C["0"]))
+        print("\n %sIn vendor/OTA it would change only:%s %s" % (C["b"], C["0"], ", ".join(plan.changes())))
+        print(" %sDry run: nothing uploaded, written or pushed.%s" % (C["y"], C["0"]))
         return 0
     if how == "files":
         return 0
@@ -2804,7 +3056,8 @@ def auto(device=None):
     for d, p_ in find_builds(device):
         newest.setdefault(d, p_)
     mine = (conf.get("MY_DEVICES") or "").split()
-    targets = [device] if device else ([d for d in newest if d in mine] if mine else list(newest)[:1])
+    targets = [device] if device else ([d for d in newest if d in mine] if mine else
+                                      [pick_newest(conf, list(newest.items()))[0][0]] if newest else [])
     targets = [d for d in targets if d in newest]
     if not targets:
         guide("build", "No build of %s in out/." % (device or ", ".join(mine) or "your phones"))

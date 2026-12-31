@@ -13,6 +13,8 @@ import re
 SOURCE, DEVICE = "Source changes:", "Device changes:"
 HEAD_RE = re.compile(r"(?m)^(?=.+\n=+[ \t]*$)")
 NO_TITLE = "(no title)"
+# What older releases wrote when a phone had no changes of its own. It never counts as a change.
+NOTHING_OWN = "• Nothing just for this phone this time. The source changelog has what's new for every phone."
 
 
 def read(path):
@@ -46,6 +48,15 @@ def clean_lines(lines):
     return cleaned
 
 
+def own_lines(lines):
+    """Changes without the lines that say there are none. Only headings left means nothing at all."""
+    def says(l):
+        return re.sub(r"^[-•*\s]+", "", l).strip().lower().rstrip(".")
+
+    out = [l for l in lines if l.strip() != NOTHING_OWN and says(l) not in ("", "none", "nothing", "n/a", "no changes")]
+    return out if any(not l.strip().endswith(":") or l.strip()[0] in "-•*" for l in out) else []
+
+
 def device_part(text):
     """The device changes of a notes text. A "Source changes:" part in it doesn't count."""
     out, skip = [], False
@@ -57,7 +68,7 @@ def device_part(text):
             skip = False
         elif l.strip() and not skip:
             out.append(l)
-    return clean_lines(out)
+    return own_lines(clean_lines(out))
 
 
 def entries(text):
@@ -75,11 +86,22 @@ def head_for(version, day=None):
     return "%s %d, %d - Alch3myOS %s" % (day.strftime("%B"), day.day, day.year, version)
 
 
+def without(path, head):
+    """A changelog file's text without the entry of this title."""
+    old = read(path) if os.path.isfile(path) else ""
+    return "".join(b for b in HEAD_RE.split(old) if b.split("\n", 1)[0].strip() != head).lstrip("\n")
+
+
+def drop_entry(path_in, path_out, head):
+    text = without(path_in, head)
+    with open(path_out, "w", encoding="utf-8") as f:
+        f.write(text)
+    return path_out
+
+
 def put_entry(path_in, path_out, head, body_lines):
     """Writes the entry on top, replacing an entry with the same title (a re-release that day)."""
-    old = read(path_in) if os.path.isfile(path_in) else ""
-    blocks = HEAD_RE.split(old)
-    old = "".join(b for b in blocks if b.split("\n", 1)[0].strip() != head).lstrip("\n")
+    old = without(path_in, head)
     os.makedirs(os.path.dirname(path_out), exist_ok=True)
     with open(path_out, "w", encoding="utf-8") as f:
         f.write("%s\n%s\n%s\n" % (head, "=" * len(head), "\n".join(body_lines).rstrip()) + ("\n" + old if old else ""))

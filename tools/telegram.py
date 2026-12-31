@@ -51,8 +51,6 @@ import changelog  # noqa: E402
 LOCAL_CONF = os.path.expanduser("~/.config/alch3my/release.conf")
 STATE_DIR = os.path.expanduser("~/.config/alch3my/telegram")
 CAPTION_MAX, TEXT_MAX = 1024, 4096
-# What a phone's changelog says for a release without changes of its own.
-NOTHING_OWN = "• Nothing just for this phone this time. The source changelog has what's new for every phone."
 DEFAULT_BUTTONS = "download boot | changelog flash | support"
 LABELS = {"download": "⬇️ Download", "file": "📦 ROM zip", "boot": "🧩 Boot Images", "source": "📜 Source changelog",
           "changelog": "📝 Changelog", "flash": "📖 How to Flash",
@@ -162,6 +160,14 @@ def settings(bash_confs=(), extra=None):
 
 def per_device(conf, key, device):
     return conf.get("%s_%s" % (key, device)) or conf.get(key, "")
+
+
+def web_link(v):
+    """A link the way phones and Telegram can open it: with the https:// that's often left out."""
+    v = (v or "").strip()
+    if v.startswith("@"):
+        return "https://t.me/" + v[1:]
+    return "https://" + v if re.match(r"[\w-]+(\.[\w-]+)+(/|$)", v) else v
 
 
 def yes(v):
@@ -325,8 +331,8 @@ def links(state, conf):
             "source": L.get("source") or "%s/changelog.html?view=source" % site,
             "changelog": L.get("device") or "%s/changelog.html?device=%s" % (site, d),
             "flash": L.get("flash") or "%s/install.html?device=%s" % (site, d),
-            "support": conf.get("SUPPORT_GROUP") or L.get("support") or per_device(conf, "TELEGRAM", d),
-            "donate": per_device(conf, "PAYPAL", d)}
+            "support": web_link(conf.get("SUPPORT_GROUP") or L.get("support") or per_device(conf, "TELEGRAM", d)),
+            "donate": web_link(per_device(conf, "PAYPAL", d))}
 
 
 def render(state, conf, local_dir=None, fit_caption=False):
@@ -600,8 +606,12 @@ def release(state, conf, state_dir=None, local_dir=None):
 
 def changelog_entries(path):
     """A changelog file as [(title, lines)], newest first."""
+    return entries_in(read(path)) if os.path.isfile(path) else []
+
+
+def entries_in(text):
     out = []
-    for b in re.split(r"(?m)^(?=.+\n=+[ \t]*$)", read(path)) if os.path.isfile(path) else []:
+    for b in re.split(r"(?m)^(?=.+\n=+[ \t]*$)", text):
         if re.match(r".+\n=+[ \t]*(\n|$)", b):
             title, _, body = b.split("\n", 2) if b.count("\n") > 1 else (b.split("\n")[0], "", "")
             out.append((title.strip(), [l for l in body.split("\n") if l.strip()]))
@@ -616,7 +626,7 @@ def source_changes(title):
         next((ls for t, ls in es if t and title and t != changelog.NO_TITLE and (t in title or title in t)), [])
 
 
-NOTES = ("Source changelog", "Pulled back", "Put back", "Reason")
+NOTES = ("Source changelog", "Device changelog", "Pulled back", "Put back", "Reason")
 
 
 def notes_in(message):
@@ -624,11 +634,76 @@ def notes_in(message):
     return dict(re.findall(r"(?m)^(%s): (.+?)\s*$" % "|".join(NOTES), message or ""))
 
 
+def git(*args):
+    r = subprocess.run(["git", "-C", REPO] + list(args), capture_output=True, encoding="utf-8", errors="replace")
+    return r.stdout if r.returncode == 0 else ""
+
+
+def history(device, ref="HEAD"):
+    """The commits that changed this phone's entry, newest first: (commit, its builds then, message)."""
+    for item in git("log", "-n", "40", "--format=%H%x1f%B%x1e", ref, "--", "builds/*/%s.json" % device).split("\x1e"):
+        commit, sep, message = item.strip().partition("\x1f")
+        if not sep:
+            continue
+        builds = []
+        for variant in ("gapps", "vanilla"):
+            try:
+                e = json.loads(git("show", "%s:builds/%s/%s.json" % (commit, variant, device)))["response"][0]
+                builds.append(e.get("filename"))
+            except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+                builds.append(None)
+        yield commit, tuple(builds), message
+
+
 def release_notes(device, ref="HEAD"):
-    """notes_in() of the commit that last changed this phone's build."""
-    r = subprocess.run(["git", "-C", REPO, "log", "-1", "--format=%B", ref, "--", "builds/*/%s.json" % device],
-                       capture_output=True, encoding="utf-8", errors="replace")
-    return notes_in(r.stdout) if r.returncode == 0 else {}
+    """notes_in() of the commit that released this phone's build. Later ones that only corrected its
+    entry have no notes and are passed over."""
+    now = None
+    for _, builds, message in history(device, ref):
+        now = now or builds
+        found = notes_in(message)
+        if builds != now or found:
+            return found if builds == now else {}
+    return {}
+
+
+def release_entry(device, notes=None):
+    """The entry in changelogs/<device>.txt that belongs to the phone's newest build: (title, lines), or
+    None when that build has no changes of its own."""
+    def own(es):
+        return [(t, changelog.own_lines(ls)) for t, ls in es]
+
+    es = own(changelog_entries(os.path.join(REPO, "changelogs", device + ".txt")))
+    said = (release_notes(device) if notes is None else notes).get("Device changelog")
+    if said:
+        found = next((e for e in es if e[0] == said), None)
+    else:
+        found, now = es[0] if es else None, None
+        for commit, builds, _ in history(device) if found else ():
+            now = now or builds
+            if builds != now:
+                if own(entries_in(git("show", "%s:changelogs/%s.txt" % (commit, device))))[:1] == [found]:
+                    found = None
+                break
+    return found if found and found[1] else None
+
+
+def newest_source(device, version):
+    """The source changes a release went out with, when its commit doesn't say: the ones for its version
+    that were on top of changelogs/source.txt then."""
+    now, landed = None, ""
+    for commit, builds, _ in history(device):
+        now = now or builds
+        if builds != now:
+            break
+        landed = commit
+    p = os.path.join(REPO, "changelogs", "source.txt")
+    text = git("show", landed + ":changelogs/source.txt") if landed else ""
+    for i, (title, lines) in enumerate(changelog.source_blocks(text or (read(p) if os.path.isfile(p) else ""))):
+        ver = changelog.head_info(title)[1]
+        if ver == version or ver is None and i == 0:
+            return lines
+    return []
 
 
 def state_from_ota(device, conf):
@@ -643,16 +718,17 @@ def state_from_ota(device, conf):
             break
     else:
         return None
-    src, dev = [], []
-    title, lines = next(iter(changelog_entries(os.path.join(REPO, "changelogs", device + ".txt"))), ("", []))
+    src, dev, notes = [], [], release_notes(device)
+    title, lines = release_entry(device, notes) or ("", [])
     cur = dev
     for l in lines:
         if l.strip() in ("Source changes:", "Device changes:"):
             cur = src if l.strip().startswith("Source") else dev
-        elif l.strip() != NOTHING_OWN:
+        else:
             cur.append(l)
-    from_ = release_notes(device).get("Source changelog")
-    src = src or ([] if from_ == "none" else source_changes(from_ or title) or source_changes(title))
+    from_ = notes.get("Source changelog")
+    if not src and from_ != "none":
+        src = source_changes(from_ or title) or source_changes(title) or newest_source(device, e.get("version", ""))
     when = _format_date(e.get("timestamp"))
     return {"values": {"model": device_model(device, conf), "device": device, "version": e.get("version", ""),
                        "android": conf.get("ANDROID_VERSION") or "17", "status": e.get("buildtype", ""),

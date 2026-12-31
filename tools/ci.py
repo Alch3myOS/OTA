@@ -233,6 +233,7 @@ def pr_check(base):
     if publish.check_all() != 0:
         problems.append("a builds/*.json file wouldn't load in the Updater (see above)")
     changed = (git("diff", "--name-only", base, "HEAD") or "").split()
+    conf = tg.simple_conf(os.path.join(HERE, "release.conf"))
     say("── Files in this pull request: %s" % (", ".join(changed) or "none"))
     outside = [f for f in changed if not f.startswith(RELEASE_PATHS)]
     if outside:
@@ -256,6 +257,8 @@ def pr_check(base):
             continue
         if now.get("device") and now["device"] != device:
             problems.append("%s says it's for %s" % (path, now["device"]))
+        for odd in publish.oddities(conf, device, now):
+            say("::warning::%s" % odd)
         if not pulled and was and now.get("filename") != was.get("filename") \
                 and int(now.get("timestamp") or 0) <= int(was.get("timestamp") or 0):
             problems.append("%s: %s isn't newer than %s, so the Updater won't offer it"

@@ -8,6 +8,8 @@
 # Settings (yours, in ~/.config/alch3my/release.conf; KEY_<device> wins over KEY):
 #   UPLOAD_HOST=sourceforge|rclone|server|manual
 #   SF_USER=you                       SF_PATH={device}/{version}       (SF_PROJECT is in tools/release.conf)
+#     SourceForge is one project for every phone, so a folder without {device} is taken as one inside
+#     the phone's own. Start it with / to mean the project's home instead.
 #   RCLONE_REMOTE=gdrive:             RCLONE_PATH=Alch3myOS/{device}/{version}
 #   SERVER_DEST=you@host:/srv/files/{device}/{version}
 #   SERVER_URL=https://files.example.com/{device}/{version}
@@ -43,16 +45,87 @@ def fill(tpl, device, version):
     return (tpl or "").replace("{device}", device).replace("{version}", version or "")
 
 
+def in_phone(tpl, device):
+    """A SourceForge folder, inside the phone's own one: "1.2" is "{device}/1.2". One that starts with /
+    is left alone: that's counted from the project's home."""
+    parts = [p.strip() for p in (tpl or "").split("/") if p.strip()]
+    if (tpl or "").startswith("/") and parts:
+        return "/" + "/".join(parts)
+    parts = ["{device}" if p.lower() == device else p for p in parts]
+    if not any("{device}" in p for p in parts):
+        parts.insert(0, "{device}")
+    return "/".join(parts)
+
+
+def usual(conf, device):
+    """The folder this phone's files go in when nothing else was picked, as a template. A version in the
+    SourceForge setting stands for each build's own: "1.1" doesn't keep 1.2 in it."""
+    h = host_of(conf, device)
+    if h == "sourceforge":
+        saved = "/".join("{version}" if re.match(r"\s*\d+(\.\d+)+\s*$", p) else p for p in conf_for(conf, "SF_PATH", device).split("/"))
+        return in_phone(saved or "{device}/{version}", device)
+    if h == "rclone":
+        return conf_for(conf, "RCLONE_PATH", device) or "Alch3myOS/{device}/{version}"
+    return conf_for(conf, "SERVER_DEST", device) if h == "server" else ""
+
+
 def where(conf, device, version, override=None):
     """The folder the files go in, for this phone's host (the template filled in)."""
     h = host_of(conf, device)
     if h == "sourceforge":
-        return fill(override or conf_for(conf, "SF_PATH", device) or "{device}/{version}", device, version).strip("/")
+        return fill(in_phone(override, device) if override else usual(conf, device), device, version).strip("/")
     if h == "rclone":
-        return fill(override or conf_for(conf, "RCLONE_PATH", device) or "Alch3myOS/{device}/{version}", device, version).rstrip("/")
+        return fill(override or usual(conf, device), device, version).rstrip("/")
     if h == "server":
-        return fill(override or conf_for(conf, "SERVER_DEST", device), device, version).rstrip("/")
+        return fill(override or usual(conf, device), device, version).rstrip("/")
     return ""
+
+
+def exactly(conf, device, folder):
+    """A folder where() already filled in, as an override that where() leaves as it is."""
+    return "/" + folder if host_of(conf, device) == "sourceforge" and folder else folder
+
+
+def outside(conf, device, folder):
+    """Is this SourceForge folder somewhere else than in the phone's own?"""
+    return host_of(conf, device) == "sourceforge" and device not in folder.lower().split("/")
+
+
+def home(conf, device, folder):
+    """The folder to look around in for this phone: its own one, or the one above the files."""
+    parts = folder.split("/")
+    for i, p in enumerate(parts[:-1]):
+        if p.lower() == device:
+            return "/".join(parts[:i + 1])
+    if parts[-1].lower() == device or len(parts) == 1:
+        return folder
+    return "/".join(parts[:-1])
+
+
+def as_template(conf, device, version, folder):
+    """A folder with this phone and version in it, the way the settings write it."""
+    parts = ["{device}" if p.lower() == device else p for p in folder.split("/")]
+    if version:
+        parts = [re.sub(r"(?<![\d.])%s(?!\.?\d)" % re.escape(version), "{version}", p) for p in parts]
+    return ("/" if outside(conf, device, folder) else "") + "/".join(parts)
+
+
+def typed(conf, device, version, folder, text):
+    """What someone typed as a template: a folder in the phone's own one, or with a / in front, one from
+    the top. folder: where the files go now."""
+    h, text = host_of(conf, device), text.strip()
+    parts = [p.strip() for p in text.split("/") if p.strip()]
+    if h == "server" and re.match(r"[^/]+@?[^/]*:", text):
+        return text.rstrip("/")
+    if text.startswith("/"):
+        return {"sourceforge": "/", "server": folder.split(":", 1)[0] + ":/"}.get(h, "") + "/".join(parts)
+    base = "{device}" if outside(conf, device, folder) else as_template(conf, device, version, home(conf, device, folder))
+    top = fill(base, device, version).lower().split("/")
+    if fill("/".join(parts), device, version).lower().split("/")[:len(top)] == top:
+        parts = parts[len(top):]
+    elif parts and parts[0].lower() in (device, "{device}") and top[-1] == device:
+        parts = parts[1:]
+    return "/".join([base] + parts)
 
 
 def under(folder, sub):
@@ -80,7 +153,7 @@ def describe(conf, device, version, folder):
     if h == "rclone":
         return "%s%s/" % (remote(conf, device), folder)
     if h == "server":
-        return "%s/  (downloads from %s/)" % (folder, server_url(conf, device, version).rstrip("/"))
+        return "%s/  (downloads from %s/)" % (folder, server_url(conf, device, version, folder))
     return "wherever you upload them (you paste the links)"
 
 
@@ -89,8 +162,19 @@ def remote(conf, device):
     return r if r.endswith(":") or not r else r + ":"
 
 
-def server_url(conf, device, version):
-    return fill(conf_for(conf, "SERVER_URL", device), device, version)
+def server_url(conf, device, version, folder=None):
+    """The web address of a folder on your server: SERVER_URL, or the one next to it when the files go
+    to another folder than SERVER_DEST says."""
+    dest, url = conf_for(conf, "SERVER_DEST", device), conf_for(conf, "SERVER_URL", device)
+    mine, web = fill(dest, device, version).rstrip("/"), fill(url, device, version).rstrip("/")
+    if not web or not folder or folder == mine:
+        return web
+    if folder.startswith(mine + "/"):
+        return web + folder[len(mine):]
+    a, b = (t[:t.index("{")].rpartition("/")[0] if "{" in t else t.rstrip("/") for t in (dest, url))
+    if folder.startswith(a + "/") and dest[len(a):].strip("/") == url[len(b):].strip("/"):
+        return b + folder[len(a):]
+    return web
 
 
 def sf_hint(why):
@@ -195,6 +279,44 @@ def upload(conf, device, folder, files):
         raise HostError(str(e))
 
 
+def find_rom(conf, device, version, folder, rom):
+    """Another folder on SourceForge that has this ROM zip already, all of it: usually where it landed
+    before the folder was right. None when there's none (or on another host)."""
+    if host_of(conf, device) != "sourceforge":
+        return None
+    others = ["", device, version, "%s/%s" % (device, version), conf_for(conf, "SF_PATH", device), usual(conf, device)]
+    others = [fill(o, device, version).strip("/") for o in others]
+    there = sfupload.find(conf_for(conf, "SF_USER", device), conf.get("SF_PROJECT", ""),
+                          [folder] + [o for o in dict.fromkeys(others) if o != folder],
+                          os.path.basename(rom), os.path.getsize(rom))
+    return None if not there or folder in there else there[0]
+
+
+def look(conf, device, folder):
+    """What's in a folder on this phone's host: ([folders], [files], why). why: "" when it could be
+    seen, "new" when the folder isn't there yet."""
+    h = host_of(conf, device)
+    try:
+        if h == "sourceforge":
+            return sfupload.look(conf_for(conf, "SF_USER", device), conf.get("SF_PROJECT", ""), folder)
+        if h == "rclone":
+            p = subprocess.run(["rclone", "lsf", remote(conf, device) + folder], capture_output=True, text=True, timeout=60)
+            gone = p.returncode == 3
+        elif h == "server":
+            host, path = folder.split(":", 1)
+            p = subprocess.run(SSH + [host, "[ -d %s ] || exit 44; ls -1p %s" % ((shquote(path or "."),) * 2)],
+                               capture_output=True, text=True, timeout=60)
+            gone = p.returncode == 44
+        else:
+            return [], [], "you upload by hand"
+    except (subprocess.TimeoutExpired, OSError):
+        return [], [], "%s didn't answer" % NAMES[h].split(" (")[0]
+    if p.returncode != 0:
+        return [], [], "new" if gone else (p.stderr.strip().splitlines() or ["it can't be opened"])[-1]
+    names = [n for n in p.stdout.splitlines() if n]
+    return [n[:-1] for n in names if n.endswith("/")], [n for n in names if not n.endswith("/")], ""
+
+
 TESTING, PULLED = "testing", "pulled-back"
 
 
@@ -290,7 +412,7 @@ def link(conf, device, version, folder, filename, planned=False):
             raise HostError("no download link: set SF_PROJECT in release.conf, or pass --url")
         return "https://sourceforge.net/projects/%s/files/%s/%s/download" % (proj, folder, filename)
     if h == "server":
-        base = server_url(conf, device, version).rstrip("/")
+        base = server_url(conf, device, version, folder)
         if not base:
             raise HostError("SERVER_URL isn't set, so there's no download link")
         return "%s/%s" % (base, urllib.parse.quote(filename))
@@ -322,7 +444,7 @@ def folder_link(conf, device, version, folder, sub=""):
     if h == "sourceforge" and conf.get("SF_PROJECT"):
         return "https://sourceforge.net/projects/%s/files/%s/" % (conf["SF_PROJECT"], under(folder.strip("/"), sub))
     if h == "server":
-        base = server_url(conf, device, version).rstrip("/")
+        base = server_url(conf, device, version, folder)
         return under(base, sub) + "/" if base else ""
     return ""
 
