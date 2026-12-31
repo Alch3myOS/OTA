@@ -1,20 +1,20 @@
 {
   "response": [
     {
-      "maintainer": "Libra420T",
       "device": "blazer",
-      "filename": "Alch3myOS-1.0-blazer-OFFICIAL-20260819-1842.zip",
-      "download": "https://sourceforge.net/projects/libra420t-alch3my/files/blazer/1.0/Alch3myOS-1.0-blazer-OFFICIAL-20260819-1842.zip/download",
-      "timestamp": 1787178935,
-      "md5": "6865c5f3a7a13e0af9958bac095526d8",
-      "sha256": "b1559d740f3c83bde8c659e23bff3eb48c68fead2d5cc9c5ec471bcb1bd1cc5d",
-      "size": 3523367093,
-      "version": "1.0",
+      "maintainer": "Libra420T",
+      "version": "1.1",
       "buildtype": "OFFICIAL",
-      "paypal": "https://paypal.me/ryantf420",
-      "telegram": "https://t.me/LibraAlch3my",
+      "filename": "Alch3myOS-1.1-blazer-OFFICIAL-20261229-2324.zip",
+      "size": 3827808728,
+      "timestamp": 1798603007,
+      "md5": "e2cc627fa286938996cc2de32311d0c6",
+      "sha256": "f1a6db0b8a552a6f3464485c665f261643f4f152e925cb7d65d5bd673144b412",
+      "download": "https://sourceforge.net/projects/alch3myos/files/blazer/1.1/Alch3myOS-1.1-blazer-OFFICIAL-20261229-2324.zip/download",
+      "recovery": "https://sourceforge.net/projects/alch3myos/files/blazer/1.1/IMGs/",
+      "telegram": "https://t.me/Alch3myDiscussion",
       "forum": "",
-      "recovery": ""
+     "paypal": "https://paypal.me/ryantf420"
     }
   ]
 }

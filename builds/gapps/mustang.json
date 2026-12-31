@@ -1,20 +1,20 @@
 {
   "response": [
     {
-      "maintainer": "Libra420T",
       "device": "mustang",
-      "filename": "Alch3myOS-1.0-mustang-OFFICIAL-20260819-1803.zip",
-      "download": "https://sourceforge.net/projects/libra420t-alch3my/files/mustang/1.0/Alch3myOS-1.0-mustang-OFFICIAL-20260819-1803.zip/download",
-      "timestamp": 1787176575,
-      "md5": "d36b44732424cab3a22680a8d2744148",
-      "sha256": "bafd1afa18a7f07108adea0720469d4ce79ddbcc21423bbbd0852ff3890a6de7",
-      "size": 3524682088,
-      "version": "1.0",
+      "maintainer": "Libra420T",
+      "version": "1.1",
       "buildtype": "OFFICIAL",
-      "paypal": "https://paypal.me/ryantf420",
-      "telegram": "https://t.me/LibraAlch3my",
+      "filename": "Alch3myOS-1.1-mustang-OFFICIAL-20261229-2224.zip",
+      "size": 3829713879,
+      "timestamp": 1798599167,
+      "md5": "963c1739b5c65d208f3e3cdf4cd85473",
+      "sha256": "aa37525aa22bec52ebd81ef03d5bfd5655b113599cdb0f45362a72fea563822b",
+      "download": "https://sourceforge.net/projects/alch3myos/files/mustang/1.1/Alch3myOS-1.1-mustang-OFFICIAL-20261229-2224.zip/download",
+      "recovery": "https://sourceforge.net/projects/alch3myos/files/mustang/1.1/IMGs/",
+      "telegram": "https://t.me/Alch3myDiscussion",
       "forum": "",
-      "recovery": ""
+      "paypal": "https://paypal.me/ryantf420"
     }
   ]
 }
